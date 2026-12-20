@@ -34,7 +34,7 @@ This guide covers all **UEFI (EDK2 / OVMF)** and **SeaBIOS** modifications requi
   - [`OvmfPkg/Library/QemuBootOrderLib/QemuBootOrderLib.c`](file:///home/robert/gitrepos/xnqs/edk2/OvmfPkg/Library/QemuBootOrderLib/QemuBootOrderLib.c#L1803-L1809): Dropped `EFI_VARIABLE_RUNTIME_ACCESS` from `VMMBootOrderNNNN` so it is not exposed to the guest OS at runtime.
 
 ### C. OEM Boot Logo (`LogoDxe`) & `BGRT` ACPI Table
-- [x] Replaced the TianoCore splash image ([`MdeModulePkg/Logo/Logo.bmp`](file:///home/robert/gitrepos/xnqs/edk2/MdeModulePkg/Logo/Logo.bmp)) with an ASUS / ROG OEM BMP logo (360×108, 8-bit Windows 3.x BMP).
+- [x] Replaced the TianoCore splash image ([`MdeModulePkg/Logo/Logo.bmp`](file:///home/robert/gitrepos/xnqs/edk2/MdeModulePkg/Logo/Logo.bmp)) with the custom BarelyMetal BMP boot logo (256×256, 24-bit Windows 3.x BMP).
 - [x] Verified `MdeModulePkg/Universal/Acpi/BootGraphicsResourceTableDxe/BootGraphicsResourceTableDxe.inf` and `MdeModulePkg/Logo/LogoDxe.inf` are included in [`OvmfPkgX64.dsc`](file:///home/robert/gitrepos/xnqs/edk2/OvmfPkg/OvmfPkgX64.dsc#L949-L1034) and [`OvmfPkgX64.fdf`](file:///home/robert/gitrepos/xnqs/edk2/OvmfPkg/OvmfPkgX64.fdf#L268-L274) and build with the `ALASKA` / `A M I   ` / `AMI ` ACPI header PCDs.
 
 ### D. Compile OVMF with Secure Boot, SMM & TPM 2.0
