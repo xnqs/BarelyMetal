@@ -1,0 +1,131 @@
+Subject: [PATCH 4/5] KVM: x86: msrs: Block paravirt MSRs when hidden and emulate telemetry MSRs
+
+When CPUID.01H:ECX[31] (hypervisor present bit) is hidden from the
+guest, unconditionally reject guest RDMSR/WRMSR accesses to KVM
+synthetic MSRs (0x4b564d00-0x4b564dff, MSR_KVM_WALL_CLOCK,
+MSR_KVM_SYSTEM_TIME) and Hyper-V MSRs (0x40000000-0x400000ff) with
+return value 1 (#GP(0)), bypassing ignore_msrs.
+
+Also emulate realistic bare-metal hardware telemetry MSRs in
+kvm_get_msr_common() (and accept sticky-clear/reset writes where
+architecturally valid):
+- MSR_IA32_TEMPERATURE_TARGET (0x1A2): TjMax = 100 C
+- MSR_IA32_THERM_STATUS (0x19C) & MSR_IA32_PACKAGE_THERM_STATUS (0x1B1):
+  valid digital readout corresponding to ~38-45 C
+- MSR_RAPL_POWER_UNIT (0x606) & RAPL energy status MSRs (0x611/0x619/
+  0x639/0x641): standard Intel power/energy units with monotonically
+  incrementing energy counters derived from boottime
+- MSR_IA32_MPERF (0xE7) & MSR_IA32_APERF (0xE8): monotonically
+  incrementing guest TSC-derived counters with realistic clock ratio.
+---
+diff --git a/arch/x86/kvm/x86.c b/arch/x86/kvm/x86.c
+--- a/arch/x86/kvm/x86.c
++++ b/arch/x86/kvm/x86.c
+@@ -3940,6 +3940,13 @@
+ 	u32 msr = msr_info->index;
+ 	u64 data = msr_info->data;
+ 
++	if (!msr_info->host_initiated && !kvm_guest_has_hypervisor(vcpu)) {
++		if ((msr >= 0x4b564d00 && msr <= 0x4b564dff) ||
++		    msr == MSR_KVM_WALL_CLOCK || msr == MSR_KVM_SYSTEM_TIME ||
++		    (msr >= 0x40000000 && msr <= 0x400000ff))
++			return 1;
++	}
++
+ 	/*
+ 	 * Do not allow host-initiated writes to trigger the Xen hypercall
+ 	 * page setup; it could incur locking paths which are not expected
+@@ -3958,6 +3965,10 @@
+ 	case MSR_AMD64_DC_CFG:
+ 	case MSR_AMD64_TW_CFG:
+ 	case MSR_F15H_EX_CFG:
++	case MSR_IA32_THERM_STATUS:
++	case MSR_IA32_PACKAGE_THERM_STATUS:
++	case MSR_IA32_MPERF:
++	case MSR_IA32_APERF:
+ 		break;
+ 
+ 	case MSR_IA32_UCODE_REV:
+@@ -4382,6 +4393,15 @@
+ 
+ int kvm_get_msr_common(struct kvm_vcpu *vcpu, struct msr_data *msr_info)
+ {
++	u32 msr = msr_info->index;
++
++	if (!msr_info->host_initiated && !kvm_guest_has_hypervisor(vcpu)) {
++		if ((msr >= 0x4b564d00 && msr <= 0x4b564dff) ||
++		    msr == MSR_KVM_WALL_CLOCK || msr == MSR_KVM_SYSTEM_TIME ||
++		    (msr >= 0x40000000 && msr <= 0x400000ff))
++			return 1;
++	}
++
+ 	switch (msr_info->index) {
+ 	case MSR_IA32_PLATFORM_ID:
+ 	case MSR_IA32_EBL_CR_POWERON:
+@@ -4401,19 +4421,54 @@
+ 	case MSR_AMD64_DC_CFG:
+ 	case MSR_AMD64_TW_CFG:
+ 	case MSR_F15H_EX_CFG:
+-	/*
+-	 * Intel Sandy Bridge CPUs must support the RAPL (running average power
+-	 * limit) MSRs. Just return 0, as we do not want to expose the host
+-	 * data here. Do not conditionalize this on CPUID, as KVM does not do
+-	 * so for existing CPU-specific MSRs.
+-	 */
++		msr_info->data = 0;
++		break;
+ 	case MSR_RAPL_POWER_UNIT:
+-	case MSR_PP0_ENERGY_STATUS:	/* Power plane 0 (core) */
+-	case MSR_PP1_ENERGY_STATUS:	/* Power plane 1 (graphics uncore) */
+-	case MSR_PKG_ENERGY_STATUS:	/* Total package */
+-	case MSR_DRAM_ENERGY_STATUS:	/* DRAM controller */
+-		msr_info->data = 0;
+-		break;
++		/* Power: 1/2^3 W, Energy: 1/2^14 J (61.035 uJ), Time: 1/2^10 s */
++		msr_info->data = (10ULL << 16) | (14ULL << 8) | 3ULL;
++		break;
++	case MSR_PKG_ENERGY_STATUS:	/* Total package (~30 W) */
++		msr_info->data = (u32)(ktime_get_boottime_ns() >> 11);
++		break;
++	case MSR_PP0_ENERGY_STATUS:	/* Power plane 0 (core, ~22 W) */
++		msr_info->data = (u32)(((ktime_get_boottime_ns() >> 12) * 3) >> 1);
++		break;
++	case MSR_DRAM_ENERGY_STATUS:	/* DRAM controller (~3.7 W) */
++		msr_info->data = (u32)(ktime_get_boottime_ns() >> 14);
++		break;
++	case MSR_PP1_ENERGY_STATUS:	/* Power plane 1 (uncore, ~1.9 W) */
++		msr_info->data = (u32)(ktime_get_boottime_ns() >> 15);
++		break;
++	case MSR_IA32_TEMPERATURE_TARGET:
++		/* TjMax = 100 C in bits [23:16] */
++		msr_info->data = 100ULL << 16;
++		break;
++	case MSR_IA32_THERM_STATUS: {
++		/* Digital readout = TjMax (100 C) - temp (38..45 C), valid bit set */
++		u64 temp = 38ULL + (((ktime_get_boottime_ns() >> 30) +
++				     vcpu->vcpu_id) & 7ULL);
++		u64 readout = 100ULL - temp;
++
++		msr_info->data = BIT_ULL(31) | BIT_ULL(27) | (readout << 16);
++		break;
++	}
++	case MSR_IA32_PACKAGE_THERM_STATUS: {
++		u64 temp = 40ULL + ((ktime_get_boottime_ns() >> 30) & 7ULL);
++		u64 readout = 100ULL - temp;
++
++		msr_info->data = readout << 16;
++		break;
++	}
++	case MSR_IA32_MPERF:
++	case MSR_IA32_APERF: {
++		u64 guest_tsc = kvm_scale_tsc(rdtsc(),
++					      vcpu->arch.tsc_scaling_ratio) +
++				vcpu->arch.tsc_offset;
++
++		msr_info->data = (msr_info->index == MSR_IA32_APERF) ?
++				 (guest_tsc + (guest_tsc >> 4)) : guest_tsc;
++		break;
++	}
+ 	case MSR_K7_EVNTSEL0 ... MSR_K7_EVNTSEL3:
+ 	case MSR_K7_PERFCTR0 ... MSR_K7_PERFCTR3:
+ 	case MSR_P6_PERFCTR0 ... MSR_P6_PERFCTR1:

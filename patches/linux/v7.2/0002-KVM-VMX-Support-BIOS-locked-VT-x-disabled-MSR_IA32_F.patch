@@ -1,0 +1,85 @@
+Subject: [PATCH 2/5] KVM: VMX: Support BIOS-locked VT-x disabled MSR_IA32_FEAT_CTL emulation
+
+Add kvm_intel module parameter `vmx_feat_ctl_locked` (default 0) so
+Intel hosts can choose between:
+  1. Nested VMX enabled (`nested=1`, `vmx_feat_ctl_locked=0`)
+  2. BIOS-locked VT-x disabled emulation (`vmx_feat_ctl_locked=1`),
+     keeping CPUID.01H:ECX.VMX = 1 while emulating MSR_IA32_FEAT_CTL
+     (0x3A) as FEAT_CTL_LOCKED (0x1) so guest writes to 0x3A and VMXON
+     with CR4.VMXE = 1 raise #GP(0) identically to bare metal with VT-x
+     disabled in firmware.
+---
+diff --git a/arch/x86/kvm/vmx/vmx.c b/arch/x86/kvm/vmx/vmx.c
+--- a/arch/x86/kvm/vmx/vmx.c
++++ b/arch/x86/kvm/vmx/vmx.c
+@@ -133,6 +133,15 @@
+  */
+ static bool __read_mostly nested = 1;
+ module_param(nested, bool, 0444);
++
++/*
++ * Emulate BIOS-locked VT-x disabled state (MSR_IA32_FEAT_CTL = 0x1) while
++ * still advertising CPUID.01H:ECX.VMX = 1 so RDMSR(0x3A) returns 0x1,
++ * WRMSR(0x3A) raises #GP(0), and VMXON raises #GP(0) identically to Intel
++ * bare metal with VT-x disabled in firmware.
++ */
++static bool __read_mostly vmx_feat_ctl_locked;
++module_param(vmx_feat_ctl_locked, bool, 0444);
+ 
+ bool __read_mostly enable_pml = 1;
+ module_param_named(pml, enable_pml, bool, 0444);
+@@ -2172,7 +2181,8 @@
+ 		msr_info->data = vcpu->arch.mcg_ext_ctl;
+ 		break;
+ 	case MSR_IA32_FEAT_CTL:
+-		msr_info->data = vmx->msr_ia32_feature_control;
++		msr_info->data = vmx_feat_ctl_locked ?
++				 FEAT_CTL_LOCKED : vmx->msr_ia32_feature_control;
+ 		break;
+ 	case MSR_IA32_SGXLEPUBKEYHASH0 ... MSR_IA32_SGXLEPUBKEYHASH3:
+ 		if (!msr_info->host_initiated &&
+@@ -2477,6 +2487,12 @@
+ 		vcpu->arch.mcg_ext_ctl = data;
+ 		break;
+ 	case MSR_IA32_FEAT_CTL:
++		if (vmx_feat_ctl_locked) {
++			if (!msr_info->host_initiated)
++				return 1;
++			vmx->msr_ia32_feature_control = FEAT_CTL_LOCKED;
++			break;
++		}
+ 		if (!is_vmx_feature_control_msr_valid(vmx, msr_info))
+ 			return 1;
+ 
+@@ -5011,6 +5027,8 @@
+ 	if (kvm_check_has_quirk(vcpu->kvm, KVM_X86_QUIRK_STUFF_FEATURE_MSRS))
+ 		vcpu->arch.microcode_version = 0x100000000ULL;
+ 	vmx->msr_ia32_feature_control_valid_bits = FEAT_CTL_LOCKED;
++	if (vmx_feat_ctl_locked)
++		vmx->msr_ia32_feature_control = FEAT_CTL_LOCKED;
+ 
+ 	/*
+ 	 * Enforce invariant: pi_desc.nv is always either POSTED_INTR_VECTOR
+@@ -6232,6 +6250,13 @@
+  */
+ static int handle_vmx_instruction(struct kvm_vcpu *vcpu)
+ {
++	if (vmx_feat_ctl_locked &&
++	    to_vmx(vcpu)->exit_reason.basic == EXIT_REASON_VMON &&
++	    guest_cpu_cap_has(vcpu, X86_FEATURE_VMX) &&
++	    kvm_is_cr4_bit_set(vcpu, X86_CR4_VMXE)) {
++		kvm_inject_gp(vcpu, 0);
++		return 1;
++	}
+ 	kvm_queue_exception(vcpu, UD_VECTOR);
+ 	return 1;
+ }
+@@ -8091,7 +8116,7 @@
+ 	kvm_initialize_cpu_caps();
+ 
+ 	/* CPUID 0x1 */
+-	if (nested)
++	if (nested || vmx_feat_ctl_locked)
+ 		kvm_cpu_cap_set(X86_FEATURE_VMX);
+ 
+ 	/* CPUID 0x7 */

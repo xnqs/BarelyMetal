@@ -11,20 +11,20 @@
 - [ ] **Hypervisor bit (`CPUID.01H:ECX[31]`)**: Disable in QEMU/libvirt config (`-cpu host,-hypervisor` or `<feature policy='disable' name='hypervisor'/>`).
 - [ ] **KVM Signature (`KVMKVMKVM\0\0\0` at `0x40000000`)**: Hide with `kvm=off` (`<kvm><hidden state='on'/></kvm>`).
 - [ ] **Hyper-V Enlightenments**: Choose Pure Bare-Metal (remove all `hv_*` flags) or Windows 10/11 VBS Mimicry (`+vmx`/`+svm` nested Hyper-V).
-- [ ] **Out-of-Range / Bogus CPUID Leaf Fallback**: Patch Linux KVM `arch/x86/kvm/cpuid.c` (`kvm_cpuid()`) to match physical CPU vendor fallback behavior. *(See [linux_kvm_hardening.md](file:///home/robert/.gemini/antigravity/brain/bdab07ed-ca73-47d0-a0db-50b01be1da00/linux_kvm_hardening.md))*
+- [x] **Out-of-Range / Bogus CPUID Leaf Fallback**: Patched Linux KVM [`cpuid.h`](file:///home/robert/gitrepos/xnqs/BarelyMetalLinux/arch/x86/kvm/cpuid.h#L147-L152) and [`cpuid.c`](file:///home/robert/gitrepos/xnqs/BarelyMetalLinux/arch/x86/kvm/cpuid.c#L2085-L2132) (`kvm_cpuid()` & `get_out_of_range_cpuid_entry()`) to suppress `0x40000000`–`0x4FFFFFFF` when `-hypervisor` is active and match physical Intel/AMD vendor fallback behavior. *(See [linux_kvm_hardening.md](./linux_kvm_hardening.md) & [patches/linux/](./patches/linux/))*
 
 ### B. CPU Topology, Cache & Frequency Leaves
 - [ ] **Brand, Stepping & Cache Coherence**: Configure `-cpu host,kvm=off,-hypervisor,migratable=no,+invtsc,host-cache-info=on,l3-cache=on,pmu=on`.
 - [ ] **Realistic Core/Thread Ratios**: Configure physical topology (e.g., `sockets=1,dies=1,cores=6,threads=2`).
 - [x] **Intel Frequency & Crystal Clock Leaves (`0x15` and `0x16`)**: Patched [`cpu.c`](file:///home/robert/gitrepos/xnqs/qemu/target/i386/cpu.c#L8985-L9004) (`cpu_x86_cpuid()` and [`x86_cpu_expand_features()`](file:///home/robert/gitrepos/xnqs/qemu/target/i386/cpu.c#L9951-L9961)) to pass through host leaves `0x15` and `0x16` on Intel CPUs.
-- [ ] **Intel `VMX` Bit Trap (`CPUID.01H:ECX[5]`)**: Enable nested virtualization (`kvm_intel nested=1` + `+vmx`) or emulate locked `MSR 0x3A = 0x1` in KVM.
+- [x] **Intel `VMX` Bit Trap (`CPUID.01H:ECX[5]`)**: Patched [`vmx.c`](file:///home/robert/gitrepos/xnqs/BarelyMetalLinux/arch/x86/kvm/vmx/vmx.c#L144-L145) with `kvm_intel.vmx_feat_ctl_locked` to support both nested VMX (`nested=1`, default) and BIOS-locked VT-x disabled emulation (`vmx_feat_ctl_locked=1`: `MSR 0x3A = 0x1`, `VMXON` -> `#GP(0)`).
 - [ ] **PMU (`pmu=on`)**: Enable in QEMU/libvirt CPU configuration.
 
 ---
 
 ## 2. Timing Side-Channels (`RDTSC` / `RDTSCP` / `APERF` / `TLB`)
 
-- [ ] **KVM Kernel `TSC_OFFSET` Adjustment & Slewing**: Patch `arch/x86/kvm/vmx/vmx.c` / `svm.c` to compensate unconditional VM-exit cycles and gradually slew `TSC_OFFSET`.
+- [x] **KVM Kernel `TSC_OFFSET` Adjustment & Slewing**: Patched [`kvm_host.h`](file:///home/robert/gitrepos/xnqs/BarelyMetalLinux/arch/x86/include/asm/kvm_host.h#L895-L899), [`x86.h`](file:///home/robert/gitrepos/xnqs/BarelyMetalLinux/arch/x86/kvm/x86.h#L357-L444), [`x86.c`](file:///home/robert/gitrepos/xnqs/BarelyMetalLinux/arch/x86/kvm/x86.c#L1268-L1270), [`vmx.c`](file:///home/robert/gitrepos/xnqs/BarelyMetalLinux/arch/x86/kvm/vmx/vmx.c#L7407-L7527), and [`svm.c`](file:///home/robert/gitrepos/xnqs/BarelyMetalLinux/arch/x86/kvm/svm/svm.c#L4632-L4755) to compensate unconditional VM-exit cycles (`CPUID`/`RDMSR`/`XSETBV`/`INVD`) directly via `TSC_OFFSET` and gradually slew `tsc_slew_debt` back toward real time.
 - [ ] **Host Latency Minimization**: Configure 1:1 `vcpupin`, `isolcpus`, `nohz_full`, `rcu_nocbs`, `processor.max_cstate=1 idle=poll`, and `FIFO` scheduling.
 - [ ] **2D Page-Walk Latency (EPT / NPT)**: Back guest RAM with **1 GiB Static HugePages** (`default_hugepagesz=1G hugepagesz=1G`).
 
@@ -100,10 +100,10 @@
 
 ## 9. Low-Level MSRs & KVM Instruction Emulation
 
-- [ ] **Keep `ignore_msrs=0` + Emulate Thermal / RAPL / APERF / MPERF MSRs** (`arch/x86/kvm/x86.c`).
-- [ ] **Block KVM Synthetic MSRs (`0x4b564d00`–`0x4b564dff`) & Unused Hyper-V MSRs (`0x400000xx`)** with `#GP(0)`.
-- [ ] **Patch `kvm_emulate_hypercall()` (`VMCALL`/`VMMCALL`)** to inject `#UD`.
-- [ ] **Verify `RFLAGS.TF` + `CPUID` / `MOV SS` Single-Step `#DB` Handling** in `kvm_skip_emulated_instruction()`.
+- [x] **Keep `ignore_msrs=0` + Emulate Thermal / RAPL / APERF / MPERF MSRs**: Verified `ignore_msrs=0` default and patched [`msrs.c`](file:///home/robert/gitrepos/xnqs/BarelyMetalLinux/arch/x86/kvm/msrs.c#L1954-L1999) (`kvm_get_msr_common()` / `kvm_set_msr_common()`) to emulate `MSR_IA32_TEMPERATURE_TARGET`, `MSR_IA32_THERM_STATUS`, `MSR_IA32_PACKAGE_THERM_STATUS`, `MSR_RAPL_POWER_UNIT`, RAPL energy counters (`0x611`/`0x619`/`0x639`/`0x641`), and `MSR_IA32_MPERF`/`APERF`.
+- [x] **Block KVM Synthetic MSRs (`0x4b564d00`–`0x4b564dff`) & Unused Hyper-V MSRs (`0x400000xx`)** with `#GP(0)`: Patched [`msrs.c`](file:///home/robert/gitrepos/xnqs/BarelyMetalLinux/arch/x86/kvm/msrs.c#L1458-L1463) & [`msrs.c`](file:///home/robert/gitrepos/xnqs/BarelyMetalLinux/arch/x86/kvm/msrs.c#L1926-L1931) to unconditionally return `1` (`#GP(0)`) when `-hypervisor` is active.
+- [x] **Patch `kvm_emulate_hypercall()` (`VMCALL`/`VMMCALL`)** to inject `#UD`: Patched [`x86.c`](file:///home/robert/gitrepos/xnqs/BarelyMetalLinux/arch/x86/kvm/x86.c#L7515-L7556) (`kvm_emulate_hypercall()` & `emulator_fix_hypercall()`) to inject `#UD` without returning `-KVM_ENOSYS` or patching guest opcodes.
+- [x] **Verify `RFLAGS.TF` + `CPUID` / `MOV SS` Single-Step `#DB` Handling**: Audited `kvm_skip_emulated_instruction()` / `kvm_deliver_exception_payload()` and patched [`vmx_inject_exception()`](file:///home/robert/gitrepos/xnqs/BarelyMetalLinux/arch/x86/kvm/vmx/vmx.c#L1958-L1979) to fold & clear `GUEST_PENDING_DBG_EXCEPTIONS`, preventing duplicate `#DB` on `MOV/POP SS; CPUID` with `TF=1`.
 
 ---
 

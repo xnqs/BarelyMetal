@@ -1,0 +1,544 @@
+diff --git a/arch/x86/include/asm/kvm_host.h b/arch/x86/include/asm/kvm_host.h
+--- a/arch/x86/include/asm/kvm_host.h
++++ b/arch/x86/include/asm/kvm_host.h
+@@ -916,6 +916,11 @@
+ 	u64 msr_ia32_power_ctl;
+ 	u64 l1_tsc_scaling_ratio;
+ 	u64 tsc_scaling_ratio; /* current scaling ratio */
++	u64 tsc_exit_start;
++	u64 tsc_last_comp_tsc;
++	u64 tsc_slew_debt;
++	u32 tsc_jitter_state;
++	bool tsc_comp_pending;
+ 
+ 	atomic_t nmi_queued;  /* unprocessed asynchronous NMIs */
+ 	/* Number of NMIs pending injection, not including hardware vNMIs. */
+diff --git a/arch/x86/kvm/cpuid.c b/arch/x86/kvm/cpuid.c
+--- a/arch/x86/kvm/cpuid.c
++++ b/arch/x86/kvm/cpuid.c
+@@ -1572,7 +1572,8 @@
+ 		return NULL;
+ 
+ 	if (function >= 0x40000000 && function <= 0x4fffffff)
+-		class = kvm_find_cpuid_entry(vcpu, function & 0xffffff00);
++		class = kvm_guest_has_hypervisor(vcpu) ?
++			kvm_find_cpuid_entry(vcpu, function & 0xffffff00) : NULL;
+ 	else if (function >= 0xc0000000)
+ 		class = kvm_find_cpuid_entry(vcpu, 0xc0000000);
+ 	else
+@@ -1604,7 +1605,12 @@
+ 	struct kvm_cpuid_entry2 *entry;
+ 	bool exact, used_max_basic = false;
+ 
+-	entry = kvm_find_cpuid_entry_index(vcpu, function, index);
++	if (!exact_only &&
++	    function >= 0x40000000 && function <= 0x4fffffff &&
++	    !kvm_guest_has_hypervisor(vcpu))
++		entry = NULL;
++	else
++		entry = kvm_find_cpuid_entry_index(vcpu, function, index);
+ 	exact = !!entry;
+ 
+ 	if (!entry && !exact_only) {
+diff --git a/arch/x86/kvm/cpuid.h b/arch/x86/kvm/cpuid.h
+--- a/arch/x86/kvm/cpuid.h
++++ b/arch/x86/kvm/cpuid.h
+@@ -112,6 +112,13 @@
+ 	return !guest_cpuid_is_amd_compatible(vcpu);
+ }
+ 
++static inline bool kvm_guest_has_hypervisor(struct kvm_vcpu *vcpu)
++{
++	struct kvm_cpuid_entry2 *entry = kvm_find_cpuid_entry(vcpu, 1);
++
++	return entry && (entry->ecx & BIT(31));
++}
++
+ static inline int guest_cpuid_family(struct kvm_vcpu *vcpu)
+ {
+ 	struct kvm_cpuid_entry2 *best;
+diff --git a/arch/x86/kvm/svm/svm.c b/arch/x86/kvm/svm/svm.c
+--- a/arch/x86/kvm/svm/svm.c
++++ b/arch/x86/kvm/svm/svm.c
+@@ -222,6 +222,12 @@
+ 
+ static int tsc_scaling = true;
+ module_param(tsc_scaling, int, 0444);
++
++static bool __read_mostly tsc_compensate = true;
++module_param(tsc_compensate, bool, 0644);
++
++static unsigned int __read_mostly tsc_exit_hw_overhead = 200;
++module_param(tsc_exit_hw_overhead, uint, 0644);
+ 
+ /*
+  * enable / disable AVIC.  Because the defaults differ for APICv
+@@ -4196,6 +4202,23 @@
+ 	guest_state_exit_irqoff();
+ }
+ 
++static inline bool svm_exit_needs_tsc_comp(struct vcpu_svm *svm)
++{
++	if (!tsc_compensate)
++		return false;
++
++	switch (svm->vmcb->control.exit_code) {
++	case SVM_EXIT_CPUID:
++	case SVM_EXIT_XSETBV:
++	case SVM_EXIT_INVD:
++		return true;
++	case SVM_EXIT_MSR:
++		return svm->vmcb->control.exit_info_1 == 0;
++	default:
++		return false;
++	}
++}
++
+ static __no_kcsan fastpath_t svm_vcpu_run(struct kvm_vcpu *vcpu,
+ 					  bool force_immediate_exit)
+ {
+@@ -4253,6 +4276,13 @@
+ 
+ 	kvm_wait_lapic_expire(vcpu);
+ 
++	if ((tsc_compensate || vcpu->arch.tsc_slew_debt) &&
++	    kvm_tsc_comp_apply(vcpu, tsc_exit_hw_overhead)) {
++		svm->vmcb01.ptr->control.tsc_offset = vcpu->arch.l1_tsc_offset;
++		svm->vmcb->control.tsc_offset = vcpu->arch.tsc_offset;
++		vmcb_mark_dirty(svm->vmcb, VMCB_INTERCEPTS);
++	}
++
+ 	/*
+ 	 * If this vCPU has touched SPEC_CTRL, restore the guest's value if
+ 	 * it's non-zero. Since vmentry is serialising on affected CPUs, there
+@@ -4263,6 +4293,9 @@
+ 		x86_spec_ctrl_set_guest(svm->virt_spec_ctrl);
+ 
+ 	svm_vcpu_enter_exit(vcpu, spec_ctrl_intercepted);
++
++	kvm_tsc_comp_record_exit(vcpu,
++		svm_exit_needs_tsc_comp(svm));
+ 
+ 	if (!static_cpu_has(X86_FEATURE_V_SPEC_CTRL))
+ 		x86_spec_ctrl_restore_host(svm->virt_spec_ctrl);
+diff --git a/arch/x86/kvm/vmx/vmx.c b/arch/x86/kvm/vmx/vmx.c
+--- a/arch/x86/kvm/vmx/vmx.c
++++ b/arch/x86/kvm/vmx/vmx.c
+@@ -122,6 +122,21 @@
+  */
+ static bool __read_mostly nested = 1;
+ module_param(nested, bool, 0444);
++
++/*
++ * Emulate BIOS-locked VT-x disabled state (MSR_IA32_FEAT_CTL = 0x1) while
++ * still advertising CPUID.01H:ECX.VMX = 1 so RDMSR(0x3A) returns 0x1,
++ * WRMSR(0x3A) raises #GP(0), and VMXON raises #GP(0) identically to Intel
++ * bare metal with VT-x disabled in firmware.
++ */
++static bool __read_mostly vmx_feat_ctl_locked;
++module_param(vmx_feat_ctl_locked, bool, 0444);
++
++static bool __read_mostly tsc_compensate = true;
++module_param(tsc_compensate, bool, 0644);
++
++static unsigned int __read_mostly tsc_exit_hw_overhead = 200;
++module_param(tsc_exit_hw_overhead, uint, 0644);
+ 
+ bool __read_mostly enable_pml = 1;
+ module_param_named(pml, enable_pml, bool, 0444);
+@@ -1833,6 +1848,29 @@
+ 	u32 intr_info = ex->vector | INTR_INFO_VALID_MASK;
+ 	struct vcpu_vmx *vmx = to_vmx(vcpu);
+ 
++	if (ex->vector == DB_VECTOR) {
++		if ((vmx_get_rflags(vcpu) & X86_EFLAGS_TF) &&
++		    vmx_get_interrupt_shadow(vcpu)) {
++			vmcs_writel(GUEST_PENDING_DBG_EXCEPTIONS,
++				    vmcs_readl(GUEST_PENDING_DBG_EXCEPTIONS) | DR6_BS);
++		} else if (!vmx_get_interrupt_shadow(vcpu)) {
++			/*
++			 * Fold and clear any hardware-recorded pending #DB
++			 * (e.g. from MOV/POP SS with TF=1 before an emulated
++			 * CPUID) so VM-Entry does not deliver a duplicate #DB
++			 * after the injected one.
++			 */
++			unsigned long pending_dbg =
++				vmcs_readl(GUEST_PENDING_DBG_EXCEPTIONS);
++
++			if (pending_dbg) {
++				if (ex->has_payload)
++					ex->payload |= pending_dbg;
++				vmcs_writel(GUEST_PENDING_DBG_EXCEPTIONS, 0);
++			}
++		}
++	}
++
+ 	kvm_deliver_exception_payload(vcpu, ex);
+ 
+ 	if (ex->has_error_code) {
+@@ -2075,7 +2113,8 @@
+ 		msr_info->data = vcpu->arch.mcg_ext_ctl;
+ 		break;
+ 	case MSR_IA32_FEAT_CTL:
+-		msr_info->data = vmx->msr_ia32_feature_control;
++		msr_info->data = vmx_feat_ctl_locked ?
++				 FEAT_CTL_LOCKED : vmx->msr_ia32_feature_control;
+ 		break;
+ 	case MSR_IA32_SGXLEPUBKEYHASH0 ... MSR_IA32_SGXLEPUBKEYHASH3:
+ 		if (!msr_info->host_initiated &&
+@@ -2362,6 +2401,12 @@
+ 		vcpu->arch.mcg_ext_ctl = data;
+ 		break;
+ 	case MSR_IA32_FEAT_CTL:
++		if (vmx_feat_ctl_locked) {
++			if (!msr_info->host_initiated)
++				return 1;
++			vmx->msr_ia32_feature_control = FEAT_CTL_LOCKED;
++			break;
++		}
+ 		if (!is_vmx_feature_control_msr_valid(vmx, msr_info))
+ 			return 1;
+ 
+@@ -4866,6 +4911,8 @@
+ 
+ 	vcpu->arch.microcode_version = 0x100000000ULL;
+ 	vmx->msr_ia32_feature_control_valid_bits = FEAT_CTL_LOCKED;
++	if (vmx_feat_ctl_locked)
++		vmx->msr_ia32_feature_control = FEAT_CTL_LOCKED;
+ 
+ 	/*
+ 	 * Enforce invariant: pi_desc.nv is always either POSTED_INTR_VECTOR
+@@ -6048,6 +6095,13 @@
+  */
+ static int handle_vmx_instruction(struct kvm_vcpu *vcpu)
+ {
++	if (vmx_feat_ctl_locked &&
++	    to_vmx(vcpu)->exit_reason.basic == EXIT_REASON_VMON &&
++	    guest_cpuid_has(vcpu, X86_FEATURE_VMX) &&
++	    kvm_is_cr4_bit_set(vcpu, X86_CR4_VMXE)) {
++		kvm_inject_gp(vcpu, 0);
++		return 1;
++	}
+ 	kvm_queue_exception(vcpu, UD_VECTOR);
+ 	return 1;
+ }
+@@ -7335,6 +7389,22 @@
+ 	guest_state_exit_irqoff();
+ }
+ 
++static inline bool vmx_exit_needs_tsc_comp(struct kvm_vcpu *vcpu)
++{
++	if (!tsc_compensate)
++		return false;
++
++	switch (to_vmx(vcpu)->exit_reason.basic) {
++	case EXIT_REASON_CPUID:
++	case EXIT_REASON_MSR_READ:
++	case EXIT_REASON_XSETBV:
++	case EXIT_REASON_INVD:
++		return true;
++	default:
++		return false;
++	}
++}
++
+ fastpath_t vmx_vcpu_run(struct kvm_vcpu *vcpu, bool force_immediate_exit)
+ {
+ 	struct vcpu_vmx *vmx = to_vmx(vcpu);
+@@ -7427,8 +7497,16 @@
+ 
+ 	kvm_wait_lapic_expire(vcpu);
+ 
++	if ((tsc_compensate || vcpu->arch.tsc_slew_debt) &&
++	    kvm_tsc_comp_apply(vcpu, tsc_exit_hw_overhead))
++		vmcs_write64(TSC_OFFSET, vcpu->arch.tsc_offset);
++
+ 	/* The actual VMENTER/EXIT is in the .noinstr.text section. */
+ 	vmx_vcpu_enter_exit(vcpu, __vmx_vcpu_run_flags(vmx));
++
++	kvm_tsc_comp_record_exit(vcpu,
++		!vmx->fail && !vmx->exit_reason.failed_vmentry &&
++		vmx_exit_needs_tsc_comp(vcpu));
+ 
+ 	/* All fields are clean at this point */
+ 	if (kvm_is_using_evmcs()) {
+@@ -7949,7 +8027,7 @@
+ 	kvm_set_cpu_caps();
+ 
+ 	/* CPUID 0x1 */
+-	if (nested)
++	if (nested || vmx_feat_ctl_locked)
+ 		kvm_cpu_cap_set(X86_FEATURE_VMX);
+ 
+ 	/* CPUID 0x7 */
+diff --git a/arch/x86/kvm/x86.c b/arch/x86/kvm/x86.c
+--- a/arch/x86/kvm/x86.c
++++ b/arch/x86/kvm/x86.c
+@@ -62,6 +62,7 @@
+ #include <linux/entry-kvm.h>
+ #include <linux/suspend.h>
+ #include <linux/smp.h>
++#include <linux/random.h>
+ 
+ #include <trace/events/ipi.h>
+ #include <trace/events/kvm.h>
+@@ -2615,6 +2616,8 @@
+ 				   l1_offset);
+ 
+ 	vcpu->arch.l1_tsc_offset = l1_offset;
++	vcpu->arch.tsc_slew_debt = 0;
++	vcpu->arch.tsc_comp_pending = false;
+ 
+ 	/*
+ 	 * If we are here because L1 chose not to trap WRMSR to TSC then
+@@ -3774,6 +3777,13 @@
+ 	u32 msr = msr_info->index;
+ 	u64 data = msr_info->data;
+ 
++	if (!msr_info->host_initiated && !kvm_guest_has_hypervisor(vcpu)) {
++		if ((msr >= 0x4b564d00 && msr <= 0x4b564dff) ||
++		    msr == MSR_KVM_WALL_CLOCK || msr == MSR_KVM_SYSTEM_TIME ||
++		    (msr >= 0x40000000 && msr <= 0x400000ff))
++			return 1;
++	}
++
+ 	if (msr && msr == vcpu->kvm->arch.xen_hvm_config.msr)
+ 		return kvm_xen_write_hypercall_page(vcpu, data);
+ 
+@@ -3786,6 +3796,10 @@
+ 	case MSR_AMD64_DC_CFG:
+ 	case MSR_AMD64_TW_CFG:
+ 	case MSR_F15H_EX_CFG:
++	case MSR_IA32_THERM_STATUS:
++	case MSR_IA32_PACKAGE_THERM_STATUS:
++	case MSR_IA32_MPERF:
++	case MSR_IA32_APERF:
+ 		break;
+ 
+ 	case MSR_IA32_UCODE_REV:
+@@ -4208,6 +4222,15 @@
+ 
+ int kvm_get_msr_common(struct kvm_vcpu *vcpu, struct msr_data *msr_info)
+ {
++	u32 msr = msr_info->index;
++
++	if (!msr_info->host_initiated && !kvm_guest_has_hypervisor(vcpu)) {
++		if ((msr >= 0x4b564d00 && msr <= 0x4b564dff) ||
++		    msr == MSR_KVM_WALL_CLOCK || msr == MSR_KVM_SYSTEM_TIME ||
++		    (msr >= 0x40000000 && msr <= 0x400000ff))
++			return 1;
++	}
++
+ 	switch (msr_info->index) {
+ 	case MSR_IA32_PLATFORM_ID:
+ 	case MSR_IA32_EBL_CR_POWERON:
+@@ -4227,19 +4250,54 @@
+ 	case MSR_AMD64_DC_CFG:
+ 	case MSR_AMD64_TW_CFG:
+ 	case MSR_F15H_EX_CFG:
+-	/*
+-	 * Intel Sandy Bridge CPUs must support the RAPL (running average power
+-	 * limit) MSRs. Just return 0, as we do not want to expose the host
+-	 * data here. Do not conditionalize this on CPUID, as KVM does not do
+-	 * so for existing CPU-specific MSRs.
+-	 */
++		msr_info->data = 0;
++		break;
+ 	case MSR_RAPL_POWER_UNIT:
+-	case MSR_PP0_ENERGY_STATUS:	/* Power plane 0 (core) */
+-	case MSR_PP1_ENERGY_STATUS:	/* Power plane 1 (graphics uncore) */
+-	case MSR_PKG_ENERGY_STATUS:	/* Total package */
+-	case MSR_DRAM_ENERGY_STATUS:	/* DRAM controller */
+-		msr_info->data = 0;
+-		break;
++		/* Power: 1/2^3 W, Energy: 1/2^14 J (61.035 uJ), Time: 1/2^10 s */
++		msr_info->data = (10ULL << 16) | (14ULL << 8) | 3ULL;
++		break;
++	case MSR_PKG_ENERGY_STATUS:	/* Total package (~30 W) */
++		msr_info->data = (u32)(ktime_get_boottime_ns() >> 11);
++		break;
++	case MSR_PP0_ENERGY_STATUS:	/* Power plane 0 (core, ~22 W) */
++		msr_info->data = (u32)(((ktime_get_boottime_ns() >> 12) * 3) >> 1);
++		break;
++	case MSR_DRAM_ENERGY_STATUS:	/* DRAM controller (~3.7 W) */
++		msr_info->data = (u32)(ktime_get_boottime_ns() >> 14);
++		break;
++	case MSR_PP1_ENERGY_STATUS:	/* Power plane 1 (uncore, ~1.9 W) */
++		msr_info->data = (u32)(ktime_get_boottime_ns() >> 15);
++		break;
++	case MSR_IA32_TEMPERATURE_TARGET:
++		/* TjMax = 100 C in bits [23:16] */
++		msr_info->data = 100ULL << 16;
++		break;
++	case MSR_IA32_THERM_STATUS: {
++		/* Digital readout = TjMax (100 C) - temp (38..45 C), valid bit set */
++		u64 temp = 38ULL + (((ktime_get_boottime_ns() >> 30) +
++				     vcpu->vcpu_id) & 7ULL);
++		u64 readout = 100ULL - temp;
++
++		msr_info->data = BIT_ULL(31) | BIT_ULL(27) | (readout << 16);
++		break;
++	}
++	case MSR_IA32_PACKAGE_THERM_STATUS: {
++		u64 temp = 40ULL + ((ktime_get_boottime_ns() >> 30) & 7ULL);
++		u64 readout = 100ULL - temp;
++
++		msr_info->data = readout << 16;
++		break;
++	}
++	case MSR_IA32_MPERF:
++	case MSR_IA32_APERF: {
++		u64 guest_tsc = kvm_scale_tsc(rdtsc(),
++					      vcpu->arch.tsc_scaling_ratio) +
++				vcpu->arch.tsc_offset;
++
++		msr_info->data = (msr_info->index == MSR_IA32_APERF) ?
++				 (guest_tsc + (guest_tsc >> 4)) : guest_tsc;
++		break;
++	}
+ 	case MSR_K7_EVNTSEL0 ... MSR_K7_EVNTSEL3:
+ 	case MSR_K7_PERFCTR0 ... MSR_K7_PERFCTR3:
+ 	case MSR_P6_PERFCTR0 ... MSR_P6_PERFCTR1:
+@@ -10096,11 +10154,21 @@
+ 	int op_64_bit;
+ 	int cpl;
+ 
++	if (!kvm_guest_has_hypervisor(vcpu)) {
++		kvm_queue_exception(vcpu, UD_VECTOR);
++		return 1;
++	}
++
+ 	if (kvm_xen_hypercall_enabled(vcpu->kvm))
+ 		return kvm_xen_hypercall(vcpu);
+ 
+ 	if (kvm_hv_hypercall_enabled(vcpu))
+ 		return kvm_hv_hypercall(vcpu);
++
++	if (!vcpu->arch.pv_cpuid.features) {
++		kvm_queue_exception(vcpu, UD_VECTOR);
++		return 1;
++	}
+ 
+ 	nr = kvm_rax_read(vcpu);
+ 	a0 = kvm_rbx_read(vcpu);
+@@ -10130,10 +10198,14 @@
+ 	unsigned long rip = kvm_rip_read(vcpu);
+ 
+ 	/*
+-	 * If the quirk is disabled, synthesize a #UD and let the guest pick up
+-	 * the pieces.
++	 * If the quirk is disabled or hypervisor/paravirt is hidden, synthesize
++	 * a #UD without patching guest memory.
+ 	 */
+-	if (!kvm_check_has_quirk(vcpu->kvm, KVM_X86_QUIRK_FIX_HYPERCALL_INSN)) {
++	if (!kvm_check_has_quirk(vcpu->kvm, KVM_X86_QUIRK_FIX_HYPERCALL_INSN) ||
++	    !kvm_guest_has_hypervisor(vcpu) ||
++	    (!vcpu->arch.pv_cpuid.features &&
++	     !kvm_hv_hypercall_enabled(vcpu) &&
++	     !kvm_xen_hypercall_enabled(vcpu->kvm))) {
+ 		ctxt->exception.error_code_valid = false;
+ 		ctxt->exception.vector = UD_VECTOR;
+ 		ctxt->have_exception = true;
+@@ -12249,6 +12321,7 @@
+ 	int r;
+ 
+ 	vcpu->arch.last_vmentry_cpu = -1;
++	vcpu->arch.tsc_jitter_state = get_random_u32() ?: 0x9e3779b9U;
+ 	vcpu->arch.regs_avail = ~0;
+ 	vcpu->arch.regs_dirty = ~0;
+ 
+diff --git a/arch/x86/kvm/x86.h b/arch/x86/kvm/x86.h
+--- a/arch/x86/kvm/x86.h
++++ b/arch/x86/kvm/x86.h
+@@ -568,4 +568,91 @@
+ 			 unsigned int port, void *data,  unsigned int count,
+ 			 int in);
+ 
++static inline u32 kvm_tsc_comp_jitter(struct kvm_vcpu *vcpu)
++{
++	u32 x = vcpu->arch.tsc_jitter_state;
++
++	if (unlikely(!x))
++		x = (u32)rdtsc() | 1U;
++	x ^= x << 13;
++	x ^= x >> 17;
++	x ^= x << 5;
++	vcpu->arch.tsc_jitter_state = x;
++	return x;
++}
++
++static inline void kvm_tsc_comp_record_exit(struct kvm_vcpu *vcpu,
++					    bool should_comp)
++{
++	if (should_comp && !is_guest_mode(vcpu)) {
++		vcpu->arch.tsc_exit_start = rdtsc();
++		vcpu->arch.tsc_comp_pending = true;
++	} else {
++		vcpu->arch.tsc_comp_pending = false;
++	}
++}
++
++static inline bool kvm_tsc_comp_apply(struct kvm_vcpu *vcpu, u32 hw_overhead)
++{
++	u64 now;
++
++	if (is_guest_mode(vcpu)) {
++		vcpu->arch.tsc_comp_pending = false;
++		return false;
++	}
++
++	now = rdtsc();
++
++	if (vcpu->arch.tsc_comp_pending) {
++		u64 elapsed = (now > vcpu->arch.tsc_exit_start) ?
++			      (now - vcpu->arch.tsc_exit_start) : 0;
++		u64 fake_cost = 35ULL + (kvm_tsc_comp_jitter(vcpu) % 20ULL);
++		u64 total_cost = elapsed + hw_overhead;
++
++		vcpu->arch.tsc_comp_pending = false;
++		vcpu->arch.tsc_last_comp_tsc = now;
++
++		if (total_cost > fake_cost) {
++			u64 sub = min_t(u64, total_cost - fake_cost, 500000ULL);
++			u64 max_debt = (u64)vcpu->arch.virtual_tsc_khz * 100ULL;
++
++			if (vcpu->arch.tsc_scaling_ratio !=
++			    kvm_caps.default_tsc_scaling_ratio)
++				sub = mul_u64_u64_shr(sub,
++						      vcpu->arch.tsc_scaling_ratio,
++						      kvm_caps.tsc_scaling_ratio_frac_bits);
++
++			if (!max_debt)
++				max_debt = 300000000ULL;
++
++			if (vcpu->arch.tsc_slew_debt < max_debt) {
++				if (vcpu->arch.tsc_slew_debt + sub > max_debt)
++					sub = max_debt - vcpu->arch.tsc_slew_debt;
++				vcpu->arch.l1_tsc_offset -= sub;
++				vcpu->arch.tsc_offset -= sub;
++				vcpu->arch.tsc_slew_debt += sub;
++				return true;
++			}
++		}
++		return false;
++	}
++
++	if (vcpu->arch.tsc_slew_debt &&
++	    now > vcpu->arch.tsc_last_comp_tsc &&
++	    (now - vcpu->arch.tsc_last_comp_tsc) >= 100000ULL) {
++		u64 quiet = now - vcpu->arch.tsc_last_comp_tsc;
++		u64 step = min3(vcpu->arch.tsc_slew_debt, quiet >> 4, 50000ULL);
++
++		if (step) {
++			vcpu->arch.l1_tsc_offset += step;
++			vcpu->arch.tsc_offset += step;
++			vcpu->arch.tsc_slew_debt -= step;
++			vcpu->arch.tsc_last_comp_tsc = now;
++			return true;
++		}
++	}
++
++	return false;
++}
++
+ #endif

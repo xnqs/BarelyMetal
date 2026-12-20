@@ -1,0 +1,91 @@
+Subject: [PATCH 5/5] KVM: x86: Inject #UD on disabled hypercalls and fix VMX MOV-SS #DB
+
+1. In kvm_emulate_hypercall(), inject #UD instead of returning
+   -KVM_ENOSYS (-1000) in RAX whenever the hypervisor present bit is
+   hidden or no KVM paravirt features are exposed. In
+   emulator_fix_hypercall(), also propagate #UD instead of silently
+   patching guest VMCALL/VMMCALL instruction bytes when hypervisor or
+   paravirt hypercalls are disabled.
+2. In vmx_inject_exception(), when injecting #DB with no active
+   interrupt shadow (e.g. after kvm_skip_emulated_instruction() clears
+   MOV/POP SS blocking on an emulated CPUID with RFLAGS.TF=1), fold any
+   hardware-recorded GUEST_PENDING_DBG_EXCEPTIONS bits into ex->payload
+   and clear GUEST_PENDING_DBG_EXCEPTIONS to prevent delivering a
+   spurious duplicate #DB on VM-Entry.
+---
+diff --git a/arch/x86/kvm/vmx/vmx.c b/arch/x86/kvm/vmx/vmx.c
+--- a/arch/x86/kvm/vmx/vmx.c
++++ b/arch/x86/kvm/vmx/vmx.c
+@@ -1812,6 +1812,29 @@
+ 	struct kvm_queued_exception *ex = &vcpu->arch.exception;
+ 	u32 intr_info = ex->vector | INTR_INFO_VALID_MASK;
+ 	struct vcpu_vmx *vmx = to_vmx(vcpu);
++
++	if (ex->vector == DB_VECTOR) {
++		if ((vmx_get_rflags(vcpu) & X86_EFLAGS_TF) &&
++		    vmx_get_interrupt_shadow(vcpu)) {
++			vmcs_writel(GUEST_PENDING_DBG_EXCEPTIONS,
++				    vmcs_readl(GUEST_PENDING_DBG_EXCEPTIONS) | DR6_BS);
++		} else if (!vmx_get_interrupt_shadow(vcpu)) {
++			/*
++			 * Fold and clear any hardware-recorded pending #DB
++			 * (e.g. from MOV/POP SS with TF=1 before an emulated
++			 * CPUID) so VM-Entry does not deliver a duplicate #DB
++			 * after the injected one.
++			 */
++			unsigned long pending_dbg =
++				vmcs_readl(GUEST_PENDING_DBG_EXCEPTIONS);
++
++			if (pending_dbg) {
++				if (ex->has_payload)
++					ex->payload |= pending_dbg;
++				vmcs_writel(GUEST_PENDING_DBG_EXCEPTIONS, 0);
++			}
++		}
++	}
+ 
+ 	kvm_deliver_exception_payload(vcpu, ex);
+ 
+diff --git a/arch/x86/kvm/x86.c b/arch/x86/kvm/x86.c
+--- a/arch/x86/kvm/x86.c
++++ b/arch/x86/kvm/x86.c
+@@ -9877,11 +9877,21 @@
+ 	unsigned long nr, a0, a1, a2, a3, ret;
+ 	int op_64_bit;
+ 
++	if (!kvm_guest_has_hypervisor(vcpu)) {
++		kvm_queue_exception(vcpu, UD_VECTOR);
++		return 1;
++	}
++
+ 	if (kvm_xen_hypercall_enabled(vcpu->kvm))
+ 		return kvm_xen_hypercall(vcpu);
+ 
+ 	if (kvm_hv_hypercall_enabled(vcpu))
+ 		return kvm_hv_hypercall(vcpu);
++
++	if (!vcpu->arch.pv_cpuid.features) {
++		kvm_queue_exception(vcpu, UD_VECTOR);
++		return 1;
++	}
+ 
+ 	nr = kvm_rax_read(vcpu);
+ 	a0 = kvm_rbx_read(vcpu);
+@@ -9984,10 +9994,14 @@
+ 	unsigned long rip = kvm_rip_read(vcpu);
+ 
+ 	/*
+-	 * If the quirk is disabled, synthesize a #UD and let the guest pick up
+-	 * the pieces.
++	 * If the quirk is disabled or hypervisor/paravirt is hidden, synthesize
++	 * a #UD without patching guest memory.
+ 	 */
+-	if (!kvm_check_has_quirk(vcpu->kvm, KVM_X86_QUIRK_FIX_HYPERCALL_INSN)) {
++	if (!kvm_check_has_quirk(vcpu->kvm, KVM_X86_QUIRK_FIX_HYPERCALL_INSN) ||
++	    !kvm_guest_has_hypervisor(vcpu) ||
++	    (!vcpu->arch.pv_cpuid.features &&
++	     !kvm_hv_hypercall_enabled(vcpu) &&
++	     !kvm_xen_hypercall_enabled(vcpu->kvm))) {
+ 		ctxt->exception.error_code_valid = false;
+ 		ctxt->exception.vector = UD_VECTOR;
+ 		ctxt->have_exception = true;

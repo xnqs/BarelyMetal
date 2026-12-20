@@ -1,0 +1,299 @@
+From 279db91ef262ea14fe77a7bad8875893ed03dc9b Mon Sep 17 00:00:00 2001
+From: xnqs <mick34323@gmail.com>
+Date: Sun, 20 Dec 2026 20:32:49 +0200
+Subject: [PATCH 3/5] KVM: x86: Compensate unconditional VM-exit TSC overhead
+ with slewing
+
+Compensate VM-exit timing overhead for unconditional exits (CPUID,
+RDMSR, XSETBV, INVD) on both Intel VMX and AMD SVM by measuring host
+rdtsc() across exit handling and subtracting (elapsed + hw_overhead -
+fake_native_cost) directly from the vCPU's hardware TSC_OFFSET while
+keeping l1_tsc_offset/tsc_offset synchronized.
+
+Track cumulative subtracted cycles per vCPU in vcpu->arch.tsc_slew_debt
+and gradually slew TSC_OFFSET forward back toward real time during
+normal non-compensated exits once a burst subsides, defeating both
+RDTSC+CPUID latency probes and racing-thread/wall-clock desync checks.
+
+Controlled at runtime via `tsc_compensate` (default 1) and
+`tsc_exit_hw_overhead` (default 200) module parameters on kvm_intel
+and kvm_amd.
+---
+ arch/x86/include/asm/kvm_host.h |  5 ++
+ arch/x86/kvm/svm/svm.c          | 34 +++++++++++++
+ arch/x86/kvm/vmx/vmx.c          | 30 +++++++++++
+ arch/x86/kvm/x86.c              |  4 ++
+ arch/x86/kvm/x86.h              | 88 +++++++++++++++++++++++++++++++++
+ 5 files changed, 161 insertions(+)
+
+diff --git a/arch/x86/include/asm/kvm_host.h b/arch/x86/include/asm/kvm_host.h
+index 1ee4b127004d..e9d79bea8a15 100644
+--- a/arch/x86/include/asm/kvm_host.h
++++ b/arch/x86/include/asm/kvm_host.h
+@@ -892,6 +892,11 @@ struct kvm_vcpu_arch {
+ 	u64 msr_ia32_power_ctl;
+ 	u64 l1_tsc_scaling_ratio;
+ 	u64 tsc_scaling_ratio; /* current scaling ratio */
++	u64 tsc_exit_start;
++	u64 tsc_last_comp_tsc;
++	u64 tsc_slew_debt;
++	u32 tsc_jitter_state;
++	bool tsc_comp_pending;
+ 
+ 	atomic_t nmi_queued;  /* unprocessed asynchronous NMIs */
+ 	/* Number of NMIs pending injection, not including hardware vNMIs. */
+diff --git a/arch/x86/kvm/svm/svm.c b/arch/x86/kvm/svm/svm.c
+index 2dd05cd6b757..31f0c9595072 100644
+--- a/arch/x86/kvm/svm/svm.c
++++ b/arch/x86/kvm/svm/svm.c
+@@ -165,6 +165,12 @@ module_param(lbrv, int, 0444);
+ static int __ro_after_init tsc_scaling = true;
+ module_param(tsc_scaling, int, 0444);
+ 
++static bool __read_mostly tsc_compensate = true;
++module_param(tsc_compensate, bool, 0644);
++
++static unsigned int __read_mostly tsc_exit_hw_overhead = 200;
++module_param(tsc_exit_hw_overhead, uint, 0644);
++
+ module_param(enable_device_posted_irqs, bool, 0444);
+ 
+ bool __read_mostly dump_invalid_vmcb;
+@@ -4623,6 +4629,23 @@ static noinstr void svm_vcpu_enter_exit(struct kvm_vcpu *vcpu, unsigned enter_fl
+ 	guest_state_exit_irqoff();
+ }
+ 
++static inline bool svm_exit_needs_tsc_comp(struct vcpu_svm *svm)
++{
++	if (!tsc_compensate)
++		return false;
++
++	switch (svm->vmcb->control.exit_code) {
++	case SVM_EXIT_CPUID:
++	case SVM_EXIT_XSETBV:
++	case SVM_EXIT_INVD:
++		return true;
++	case SVM_EXIT_MSR:
++		return svm->vmcb->control.exit_info_1 == 0;
++	default:
++		return false;
++	}
++}
++
+ static __no_kcsan fastpath_t svm_vcpu_run(struct kvm_vcpu *vcpu, u64 run_flags)
+ {
+ 	bool force_immediate_exit = run_flags & KVM_RUN_FORCE_IMMEDIATE_EXIT;
+@@ -4707,6 +4730,13 @@ static __no_kcsan fastpath_t svm_vcpu_run(struct kvm_vcpu *vcpu, u64 run_flags)
+ 
+ 	kvm_wait_lapic_expire(vcpu);
+ 
++	if ((tsc_compensate || vcpu->arch.tsc_slew_debt) &&
++	    kvm_tsc_comp_apply(vcpu, tsc_exit_hw_overhead)) {
++		svm->vmcb01.ptr->control.tsc_offset = vcpu->arch.l1_tsc_offset;
++		svm->vmcb->control.tsc_offset = vcpu->arch.tsc_offset;
++		vmcb_mark_dirty(svm->vmcb, VMCB_INTERCEPTS);
++	}
++
+ 	/*
+ 	 * If this vCPU has touched SPEC_CTRL, restore the guest's value if
+ 	 * it's non-zero. Since vmentry is serialising on affected CPUs, there
+@@ -4721,6 +4751,10 @@ static __no_kcsan fastpath_t svm_vcpu_run(struct kvm_vcpu *vcpu, u64 run_flags)
+ 	if (!cpu_feature_enabled(X86_FEATURE_V_SPEC_CTRL))
+ 		x86_spec_ctrl_restore_host(svm->virt_spec_ctrl);
+ 
++	kvm_tsc_comp_record_exit(vcpu,
++		!svm_is_vmrun_failure(svm->vmcb->control.exit_code) &&
++		svm_exit_needs_tsc_comp(svm));
++
+ 	/* SEV-ES guests must use the CR write traps to track CR registers. */
+ 	if (!is_sev_es_guest(vcpu)) {
+ 		vcpu->arch.cr2 = svm->vmcb->save.cr2;
+diff --git a/arch/x86/kvm/vmx/vmx.c b/arch/x86/kvm/vmx/vmx.c
+index 741c9c54f954..d38992fb7ea4 100644
+--- a/arch/x86/kvm/vmx/vmx.c
++++ b/arch/x86/kvm/vmx/vmx.c
+@@ -144,6 +144,12 @@ module_param(nested, bool, 0444);
+ static bool __read_mostly vmx_feat_ctl_locked;
+ module_param(vmx_feat_ctl_locked, bool, 0444);
+ 
++static bool __read_mostly tsc_compensate = true;
++module_param(tsc_compensate, bool, 0644);
++
++static unsigned int __read_mostly tsc_exit_hw_overhead = 200;
++module_param(tsc_exit_hw_overhead, uint, 0644);
++
+ bool __read_mostly enable_pml = 1;
+ module_param_named(pml, enable_pml, bool, 0444);
+ 
+@@ -7381,6 +7387,22 @@ static noinstr void vmx_vcpu_enter_exit(struct kvm_vcpu *vcpu,
+ 
+ static void vmx_update_hv_timer(struct kvm_vcpu *vcpu, bool force_immediate_exit);
+ 
++static inline bool vmx_exit_needs_tsc_comp(struct kvm_vcpu *vcpu)
++{
++	if (!tsc_compensate)
++		return false;
++
++	switch (vt_get_exit_reason(vcpu).basic) {
++	case EXIT_REASON_CPUID:
++	case EXIT_REASON_MSR_READ:
++	case EXIT_REASON_XSETBV:
++	case EXIT_REASON_INVD:
++		return true;
++	default:
++		return false;
++	}
++}
++
+ fastpath_t vmx_vcpu_run(struct kvm_vcpu *vcpu, u64 run_flags)
+ {
+ 	bool force_immediate_exit = run_flags & KVM_RUN_FORCE_IMMEDIATE_EXIT;
+@@ -7474,9 +7496,17 @@ fastpath_t vmx_vcpu_run(struct kvm_vcpu *vcpu, u64 run_flags)
+ 
+ 	kvm_wait_lapic_expire(vcpu);
+ 
++	if ((tsc_compensate || vcpu->arch.tsc_slew_debt) &&
++	    kvm_tsc_comp_apply(vcpu, tsc_exit_hw_overhead))
++		vmcs_write64(TSC_OFFSET, vcpu->arch.tsc_offset);
++
+ 	/* The actual VMENTER/EXIT is in the .noinstr.text section. */
+ 	vmx_vcpu_enter_exit(vcpu, __vmx_vcpu_enter_flags(vmx));
+ 
++	kvm_tsc_comp_record_exit(vcpu,
++		!vmx->fail && !vt_get_exit_reason(vcpu).failed_vmentry &&
++		vmx_exit_needs_tsc_comp(vcpu));
++
+ 	/* All fields are clean at this point */
+ 	if (kvm_is_using_evmcs()) {
+ 		current_evmcs->hv_clean_fields |=
+diff --git a/arch/x86/kvm/x86.c b/arch/x86/kvm/x86.c
+index d99ba2cb239e..4a0fb906e6b6 100644
+--- a/arch/x86/kvm/x86.c
++++ b/arch/x86/kvm/x86.c
+@@ -62,6 +62,7 @@
+ #include <linux/mem_encrypt.h>
+ #include <linux/suspend.h>
+ #include <linux/smp.h>
++#include <linux/random.h>
+ #include <linux/units.h>
+ 
+ #include <trace/events/ipi.h>
+@@ -1265,6 +1266,8 @@ void kvm_vcpu_write_tsc_offset(struct kvm_vcpu *vcpu, u64 l1_offset)
+ 				   l1_offset);
+ 
+ 	vcpu->arch.l1_tsc_offset = l1_offset;
++	vcpu->arch.tsc_slew_debt = 0;
++	vcpu->arch.tsc_comp_pending = false;
+ 
+ 	/*
+ 	 * If we are here because L1 chose not to trap WRMSR to TSC then
+@@ -9442,6 +9445,7 @@ int kvm_arch_vcpu_create(struct kvm_vcpu *vcpu)
+ 	int r;
+ 
+ 	vcpu->arch.last_vmentry_cpu = -1;
++	vcpu->arch.tsc_jitter_state = get_random_u32() ?: 0x9e3779b9U;
+ 	bitmap_fill(vcpu->arch.regs_avail, NR_VCPU_TOTAL_REGS);
+ 	bitmap_fill(vcpu->arch.regs_dirty, NR_VCPU_TOTAL_REGS);
+ 
+diff --git a/arch/x86/kvm/x86.h b/arch/x86/kvm/x86.h
+index cc9e28f32d1b..231ac6545b6f 100644
+--- a/arch/x86/kvm/x86.h
++++ b/arch/x86/kvm/x86.h
+@@ -354,6 +354,94 @@ static inline void adjust_tsc_offset_host(struct kvm_vcpu *vcpu, s64 adjustment)
+ 	adjust_tsc_offset_guest(vcpu, adjustment);
+ }
+ 
++static inline u32 kvm_tsc_comp_jitter(struct kvm_vcpu *vcpu)
++{
++	u32 x = vcpu->arch.tsc_jitter_state;
++
++	if (unlikely(!x))
++		x = (u32)rdtsc() | 1U;
++	x ^= x << 13;
++	x ^= x >> 17;
++	x ^= x << 5;
++	vcpu->arch.tsc_jitter_state = x;
++	return x;
++}
++
++static inline void kvm_tsc_comp_record_exit(struct kvm_vcpu *vcpu,
++					    bool should_comp)
++{
++	if (should_comp && !is_guest_mode(vcpu) &&
++	    !vcpu->arch.guest_tsc_protected) {
++		vcpu->arch.tsc_exit_start = rdtsc();
++		vcpu->arch.tsc_comp_pending = true;
++	} else {
++		vcpu->arch.tsc_comp_pending = false;
++	}
++}
++
++static inline bool kvm_tsc_comp_apply(struct kvm_vcpu *vcpu, u32 hw_overhead)
++{
++	u64 now;
++
++	if (is_guest_mode(vcpu) || vcpu->arch.guest_tsc_protected) {
++		vcpu->arch.tsc_comp_pending = false;
++		return false;
++	}
++
++	now = rdtsc();
++
++	if (vcpu->arch.tsc_comp_pending) {
++		u64 elapsed = (now > vcpu->arch.tsc_exit_start) ?
++			      (now - vcpu->arch.tsc_exit_start) : 0;
++		u64 fake_cost = 35ULL + (kvm_tsc_comp_jitter(vcpu) % 20ULL);
++		u64 total_cost = elapsed + hw_overhead;
++
++		vcpu->arch.tsc_comp_pending = false;
++		vcpu->arch.tsc_last_comp_tsc = now;
++
++		if (total_cost > fake_cost) {
++			u64 sub = min_t(u64, total_cost - fake_cost, 500000ULL);
++			u64 max_debt = (u64)vcpu->arch.virtual_tsc_khz * 100ULL;
++
++			if (vcpu->arch.tsc_scaling_ratio !=
++			    kvm_caps.default_tsc_scaling_ratio)
++				sub = mul_u64_u64_shr(sub,
++						      vcpu->arch.tsc_scaling_ratio,
++						      kvm_caps.tsc_scaling_ratio_frac_bits);
++
++			if (!max_debt)
++				max_debt = 300000000ULL;
++
++			if (vcpu->arch.tsc_slew_debt < max_debt) {
++				if (vcpu->arch.tsc_slew_debt + sub > max_debt)
++					sub = max_debt - vcpu->arch.tsc_slew_debt;
++				vcpu->arch.l1_tsc_offset -= sub;
++				vcpu->arch.tsc_offset -= sub;
++				vcpu->arch.tsc_slew_debt += sub;
++				return true;
++			}
++		}
++		return false;
++	}
++
++	if (vcpu->arch.tsc_slew_debt &&
++	    now > vcpu->arch.tsc_last_comp_tsc &&
++	    (now - vcpu->arch.tsc_last_comp_tsc) >= 100000ULL) {
++		u64 quiet = now - vcpu->arch.tsc_last_comp_tsc;
++		u64 step = min3(vcpu->arch.tsc_slew_debt, quiet >> 4, 50000ULL);
++
++		if (step) {
++			vcpu->arch.l1_tsc_offset += step;
++			vcpu->arch.tsc_offset += step;
++			vcpu->arch.tsc_slew_debt -= step;
++			vcpu->arch.tsc_last_comp_tsc = now;
++			return true;
++		}
++	}
++
++	return false;
++}
++
+ int kvm_read_guest_virt(struct kvm_vcpu *vcpu,
+ 	gva_t addr, void *val, unsigned int bytes,
+ 	struct x86_exception *exception);
+-- 
+2.56.0
+

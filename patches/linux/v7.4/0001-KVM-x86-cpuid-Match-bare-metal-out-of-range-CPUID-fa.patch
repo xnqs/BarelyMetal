@@ -1,0 +1,74 @@
+From 2e690f500627f5e0be3550a6b222ff748a2708c4 Mon Sep 17 00:00:00 2001
+From: xnqs <mick34323@gmail.com>
+Date: Sun, 20 Dec 2026 20:32:48 +0200
+Subject: [PATCH 1/5] KVM: x86: cpuid: Match bare-metal out-of-range CPUID
+ fallback when hidden
+
+When the guest hypervisor present bit (CPUID.01H:ECX[31]) is hidden
+(-hypervisor), physical CPUs have no hypervisor leaf range at
+0x40000000-0x4FFFFFFF.
+
+Ensure guest CPUID queries in 0x40000000-0x4FFFFFFF do not match stale
+or zeroed hypervisor entries when CPUID.01H:ECX[31] is clear, and skip
+hypervisor class lookup in get_out_of_range_cpuid_entry() so:
+- Intel-compatible guests fall back to the highest basic CPUID leaf
+  (basic->eax), matching physical Intel silicon.
+- AMD/Hygon-compatible guests return zeros across EAX/EBX/ECX/EDX,
+  matching physical AMD silicon.
+
+Internal exact_only lookups and guests with CPUID.01H:ECX[31] set
+remain unaffected.
+---
+ arch/x86/kvm/cpuid.c | 10 ++++++++--
+ arch/x86/kvm/cpuid.h |  7 +++++++
+ 2 files changed, 15 insertions(+), 2 deletions(-)
+
+diff --git a/arch/x86/kvm/cpuid.c b/arch/x86/kvm/cpuid.c
+index e267454b6c3d..7429fc18019c 100644
+--- a/arch/x86/kvm/cpuid.c
++++ b/arch/x86/kvm/cpuid.c
+@@ -2083,7 +2083,8 @@ get_out_of_range_cpuid_entry(struct kvm_vcpu *vcpu, u32 *fn_ptr, u32 index)
+ 		return NULL;
+ 
+ 	if (function >= 0x40000000 && function <= 0x4fffffff)
+-		class = kvm_find_cpuid_entry(vcpu, function & 0xffffff00);
++		class = kvm_guest_has_hypervisor(vcpu) ?
++			kvm_find_cpuid_entry(vcpu, function & 0xffffff00) : NULL;
+ 	else if (function >= 0xc0000000)
+ 		class = kvm_find_cpuid_entry(vcpu, 0xc0000000);
+ 	else
+@@ -2118,7 +2119,12 @@ bool kvm_cpuid(struct kvm_vcpu *vcpu, u32 *eax, u32 *ebx,
+ 	if (vcpu->arch.cpuid_dynamic_bits_dirty)
+ 		kvm_update_cpuid_runtime(vcpu);
+ 
+-	entry = kvm_find_cpuid_entry_index(vcpu, function, index);
++	if (!exact_only &&
++	    function >= 0x40000000 && function <= 0x4fffffff &&
++	    !kvm_guest_has_hypervisor(vcpu))
++		entry = NULL;
++	else
++		entry = kvm_find_cpuid_entry_index(vcpu, function, index);
+ 	exact = !!entry;
+ 
+ 	if (!entry && !exact_only) {
+diff --git a/arch/x86/kvm/cpuid.h b/arch/x86/kvm/cpuid.h
+index 46bfe8699e67..e74c9a36223e 100644
+--- a/arch/x86/kvm/cpuid.h
++++ b/arch/x86/kvm/cpuid.h
+@@ -144,6 +144,13 @@ static inline bool guest_cpuid_is_intel_compatible(struct kvm_vcpu *vcpu)
+ 	return !guest_cpuid_is_amd_compatible(vcpu);
+ }
+ 
++static inline bool kvm_guest_has_hypervisor(struct kvm_vcpu *vcpu)
++{
++	struct kvm_cpuid_entry2 *entry = kvm_find_cpuid_entry(vcpu, 1);
++
++	return entry && (entry->ecx & BIT(31));
++}
++
+ static inline int guest_cpuid_family(struct kvm_vcpu *vcpu)
+ {
+ 	struct kvm_cpuid_entry2 *best;
+-- 
+2.56.0
+

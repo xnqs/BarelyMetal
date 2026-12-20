@@ -6,40 +6,42 @@ This guide covers all **Linux host kernel source patches** and **host OS configu
 
 ## 1. Kernel Source Patches (`arch/x86/kvm/`)
 
+> [!NOTE]
+> All 5 kernel source patches below are applied to [`BarelyMetalLinux`](https://github.com/xnqs/BarelyMetalLinux) (Linux 7.4-rc7, verified clean with `W=1` build of `kvm.o`/`kvm-intel.o`/`kvm-amd.o` and `scripts/checkpatch.pl` 0 errors / 0 warnings) and exported as a portable modern-kernel patchset in [`patches/linux/`](./patches/linux/) (universal [`apply-barelymetal-kvm.py`](./patches/linux/apply-barelymetal-kvm.py) + pre-generated zero-fuzz series for `v6.6`, `v6.12`, `v6.18`, `v7.2`, `v7.3`, and `v7.4`).
+
 ### A. Out-of-Range / Bogus CPUID Leaf Fallback (`arch/x86/kvm/cpuid.c`)
-- [ ] Patch `kvm_cpuid()` so queries to unimplemented/out-of-range leaves (e.g., `0x13371337`, `0x40000000`–`0x4FFFFFFF` when hypervisor leaves are hidden) match your physical CPU vendor:
-  - **Intel host**: Clamp/return the values of the **highest supported basic CPUID leaf** (`max_basic_leaf`) instead of returning all zeros.
+- [x] Patch `kvm_cpuid()` so queries to unimplemented/out-of-range leaves (e.g., `0x13371337`, `0x40000000`–`0x4FFFFFFF` when hypervisor leaves are hidden) match your physical CPU vendor:
+  - **Intel host**: Clamp/return the values of the **highest supported basic CPUID leaf** (`max_basic_leaf`) instead of returning all zeros ([`cpuid.h`](file:///home/robert/gitrepos/xnqs/BarelyMetalLinux/arch/x86/kvm/cpuid.h#L147-L152), [`cpuid.c`](file:///home/robert/gitrepos/xnqs/BarelyMetalLinux/arch/x86/kvm/cpuid.c#L2085-L2132)).
   - **AMD host**: Return `0` across `EAX/EBX/ECX/EDX`.
-- [ ] Ensure `0x40000000`–`0x4FFFFFFF` does not leak zeroed hypervisor ranges on Intel silicon when `kvm=off` and `-hypervisor` are active.
+- [x] Ensure `0x40000000`–`0x4FFFFFFF` does not leak zeroed hypervisor ranges on Intel silicon when `kvm=off` and `-hypervisor` are active (skipped in both `kvm_cpuid()` and `get_out_of_range_cpuid_entry()` whenever `CPUID.01H:ECX[31]` is clear).
 
 ### B. `VMX` Bit & `MSR_IA32_FEATURE_CONTROL` (`0x3A`)
-- [ ] Decide between two bare-metal-consistent modes on Intel hosts:
-  1. **Nested VMX Enabled**: Load `kvm_intel` with `nested=1` and pass `+vmx` to QEMU.
-  2. **VT-x Locked/Disabled Emulation**: Keep `CPUID.01H:ECX.VMX = 1` (matching real Intel silicon with VT-x disabled in BIOS) and emulate `MSR_IA32_FEATURE_CONTROL` (`0x3A`) returning `0x1` (bit 0 `Lock = 1`, bit 2 `VMXON outside SMX = 0`) so `VMXON` raises `#GP(0)` identically to bare metal.
+- [x] Support both bare-metal-consistent modes on Intel hosts via [`vmx.c`](file:///home/robert/gitrepos/xnqs/BarelyMetalLinux/arch/x86/kvm/vmx/vmx.c#L144-L145) (`vmx_feat_ctl_locked` module parameter):
+  1. **Nested VMX Enabled** (default `nested=1 vmx_feat_ctl_locked=0`): Load `kvm_intel` with `nested=1` and pass `+vmx` to QEMU.
+  2. **VT-x Locked/Disabled Emulation** (`vmx_feat_ctl_locked=1`): Keeps `CPUID.01H:ECX.VMX = 1` ([`vmx.c`](file:///home/robert/gitrepos/xnqs/BarelyMetalLinux/arch/x86/kvm/vmx/vmx.c#L8023-L8024)) and emulates `MSR_IA32_FEAT_CTL` (`0x3A`) returning `0x1` (`FEAT_CTL_LOCKED`) with `#GP(0)` on guest writes and `#GP(0)` on `VMXON` with `CR4.VMXE=1` ([`vmx.c`](file:///home/robert/gitrepos/xnqs/BarelyMetalLinux/arch/x86/kvm/vmx/vmx.c#L2222-L2537), [`handle_vmx_instruction()`](file:///home/robert/gitrepos/xnqs/BarelyMetalLinux/arch/x86/kvm/vmx/vmx.c#L6290-L6302)).
 
 ### C. VM-Exit Timing Compensation (`TSC_OFFSET` Adjustment & Slewing)
-- [ ] Patch `arch/x86/kvm/vmx/vmx.c` (Intel) or `arch/x86/kvm/svm/svm.c` (AMD):
-  - **Do not** enable `CPU_BASED_RDTSC_EXITING` to return static fake values.
-  - Record `rdtsc()` immediately upon VM-Exit entry and again right before `VMRESUME`/`VMRUN` for unconditional exits (`EXIT_REASON_CPUID`, `EXIT_REASON_MSR_READ`, `EXIT_REASON_XSETBV`, `EXIT_REASON_INVD`).
-  - Subtract `(exit_cycles - fake_native_cost)` (e.g., `35 + (get_random_u32() % 20)` cycles) from the vCPU's hardware `TSC_OFFSET` (`vmcs_write64(TSC_OFFSET, ...)` on Intel, `vmcb->control.tsc_offset` on AMD).
-- [ ] **Defeat Racing-Thread & Wall-Clock Desync Checks**:
-  - Track cumulative subtracted cycles per vCPU (`vcpu->arch.tsc_slew_debt`) and gradually slew `TSC_OFFSET` forward back toward real time during normal execution after a `CPUID` burst subsides, keeping `RDTSC` aligned with `QueryPerformanceCounter`, HPET, ACPI PM Timer, and NTP/HTTPS RTT.
+- [x] Patched both Intel [`vmx.c`](file:///home/robert/gitrepos/xnqs/BarelyMetalLinux/arch/x86/kvm/vmx/vmx.c#L7407-L7527) and AMD [`svm.c`](file:///home/robert/gitrepos/xnqs/BarelyMetalLinux/arch/x86/kvm/svm/svm.c#L4632-L4755) with shared helpers in [`x86.h`](file:///home/robert/gitrepos/xnqs/BarelyMetalLinux/arch/x86/kvm/x86.h#L357-L444) and [`kvm_host.h`](file:///home/robert/gitrepos/xnqs/BarelyMetalLinux/arch/x86/include/asm/kvm_host.h#L895-L899):
+  - Does **not** enable `CPU_BASED_RDTSC_EXITING`.
+  - Records `rdtsc()` immediately upon VM-Exit entry and right before VM-Entry for unconditional exits (`EXIT_REASON_CPUID`, `EXIT_REASON_MSR_READ`, `EXIT_REASON_XSETBV`, `EXIT_REASON_INVD` on VMX; `SVM_EXIT_CPUID`, `SVM_EXIT_MSR` read, `SVM_EXIT_XSETBV`, `SVM_EXIT_INVD` on SVM).
+  - Subtracts `(elapsed + tsc_exit_hw_overhead - fake_native_cost)` (`35 + (jitter % 20)` cycles via lock-free per-vCPU xorshift32 seeded in [`x86.c`](file:///home/robert/gitrepos/xnqs/BarelyMetalLinux/arch/x86/kvm/x86.c#L9448)) directly from hardware `TSC_OFFSET` (`vmcs_write64(TSC_OFFSET, ...)` on Intel, `vmcb->control.tsc_offset` on AMD) while keeping `l1_tsc_offset`/`tsc_offset` synchronized.
+- [x] **Defeat Racing-Thread & Wall-Clock Desync Checks**:
+  - Tracks cumulative subtracted cycles per vCPU in `vcpu->arch.tsc_slew_debt` (capped at 100 ms, reset on explicit `kvm_vcpu_write_tsc_offset()` in [`x86.c`](file:///home/robert/gitrepos/xnqs/BarelyMetalLinux/arch/x86/kvm/x86.c#L1268-L1270)) and gradually slews `TSC_OFFSET` forward back toward real time during normal non-compensated exits once a burst subsides (`>= 100,000` quiet cycles), keeping `RDTSC` aligned with `QueryPerformanceCounter`, HPET, ACPI PM Timer, and NTP/HTTPS RTT.
 
-### D. Low-Level MSR Handling (`arch/x86/kvm/x86.c`)
-- [ ] **Never set `ignore_msrs=1`**: Keep `options kvm ignore_msrs=0` so invalid MSRs (`RDMSR(0xDEADBEEF)`) properly inject `#GP(0)`.
-- [ ] **Block KVM Synthetic MSRs (`0x4b564d00`–`0x4b564dff`)**:
-  - In `kvm_get_msr_common()` and `kvm_set_msr_common()`, return `1` (inject `#GP(0)`) for `MSR_KVM_WALL_CLOCK`, `MSR_KVM_SYSTEM_TIME`, `MSR_KVM_WALL_CLOCK_NEW`, `MSR_KVM_SYSTEM_TIME_NEW`, `MSR_KVM_ASYNC_PF_EN`, `MSR_KVM_STEAL_TIME`, `MSR_KVM_PV_EOI_EN`, `MSR_KVM_POLL_CONTROL`, etc.
-  - If using the **Pure Bare-Metal Strategy** (not mimicking Windows VBS/Hyper-V), also reject `0x40000000`–`0x400000FF` Hyper-V MSRs with `#GP(0)`.
-- [ ] **Emulate Realistic Hardware Telemetry MSRs** in `kvm_get_msr_common()`:
-  - `MSR_IA32_THERM_STATUS` (`0x19C`) & `MSR_TEMPERATURE_TARGET` (`0x1A2`): Return realistic TjMax (e.g., 100 °C) and digital readout (~38–45 °C) with valid bit set.
-  - `MSR_PKG_ENERGY_STATUS` (`0x611`) / RAPL counters: Return a monotonically incrementing energy counter derived from host uptime/TSC.
-  - `IA32_APERF` (`0xE8`) & `IA32_MPERF` (`0xE7`): Return realistic incrementing clock ratios.
+### D. Low-Level MSR Handling (`arch/x86/kvm/msrs.c` / `arch/x86/kvm/x86.c`)
+- [x] **Verified `ignore_msrs=0` default** in [`msrs.c`](file:///home/robert/gitrepos/xnqs/BarelyMetalLinux/arch/x86/kvm/msrs.c#L16) so invalid MSRs (`RDMSR(0xDEADBEEF)`) properly inject `#GP(0)`.
+- [x] **Block KVM Synthetic MSRs (`0x4b564d00`–`0x4b564dff`) & Hyper-V MSRs (`0x40000000`–`0x400000FF`)**:
+  - In [`kvm_set_msr_common()`](file:///home/robert/gitrepos/xnqs/BarelyMetalLinux/arch/x86/kvm/msrs.c#L1458-L1463) and [`kvm_get_msr_common()`](file:///home/robert/gitrepos/xnqs/BarelyMetalLinux/arch/x86/kvm/msrs.c#L1926-L1931), unconditionally return `1` (`#GP(0)`, bypassing `ignore_msrs`) for `0x4b564d00`–`0x4b564dff`, `MSR_KVM_WALL_CLOCK` (`0x11`), `MSR_KVM_SYSTEM_TIME` (`0x12`), and `0x40000000`–`0x400000FF` whenever `-hypervisor` (`CPUID.01H:ECX[31] == 0`) is active.
+- [x] **Emulate Realistic Hardware Telemetry MSRs** in [`kvm_get_msr_common()`](file:///home/robert/gitrepos/xnqs/BarelyMetalLinux/arch/x86/kvm/msrs.c#L1954-L1999) (with safe write handling in `kvm_set_msr_common()`):
+  - `MSR_IA32_TEMPERATURE_TARGET` (`0x1A2`), `MSR_IA32_THERM_STATUS` (`0x19C`) & `MSR_IA32_PACKAGE_THERM_STATUS` (`0x1B1`): TjMax = `100 °C`, valid digital readout fluctuating naturally across `~38–45 °C`.
+  - `MSR_RAPL_POWER_UNIT` (`0x606`) & RAPL energy counters (`MSR_PKG_ENERGY_STATUS` `0x611`, `MSR_PP0_ENERGY_STATUS` `0x639`, `MSR_DRAM_ENERGY_STATUS` `0x619`, `MSR_PP1_ENERGY_STATUS` `0x641`): standard Intel desktop power/energy units (`0x000a0e03`) with monotonically incrementing 32-bit counters derived from `ktime_get_boottime_ns()`.
+  - `MSR_IA32_MPERF` (`0xE7`) & `MSR_IA32_APERF` (`0xE8`): monotonically incrementing counters derived from guest TSC with a realistic ~1.0625x effective clock ratio.
 
-### E. Hypercall `#UD` & Single-Step `#DB` Emulation (`arch/x86/kvm/x86.c`)
-- [ ] **Patch `kvm_emulate_hypercall()`**:
-  - Instead of returning `-KVM_ENOSYS` (`-1000`) in `RAX`, call `kvm_queue_exception(vcpu, UD_VECTOR)` so `VMCALL` / `VMMCALL` raises `#UD` identically to bare metal outside VMX root operation.
-- [ ] **Verify Single-Step Trap Flag (`RFLAGS.TF`)**:
-  - Audit `kvm_skip_emulated_instruction()` to confirm `#DB` injection (`DR6.BS = 1` with modern BLD/RTM bits preserved) matches bare-metal silicon for `TF=1` before `CPUID` and `POP SS; CPUID` / `MOV SS; CPUID`.
+### E. Hypercall `#UD` & Single-Step `#DB` Emulation (`arch/x86/kvm/x86.c` & `arch/x86/kvm/vmx/vmx.c`)
+- [x] **Patched [`kvm_emulate_hypercall()`](file:///home/robert/gitrepos/xnqs/BarelyMetalLinux/arch/x86/kvm/x86.c#L7515-L7535) & [`emulator_fix_hypercall()`](file:///home/robert/gitrepos/xnqs/BarelyMetalLinux/arch/x86/kvm/x86.c#L7548-L7556)**:
+  - Calls `kvm_queue_exception(vcpu, UD_VECTOR)` instead of returning `-KVM_ENOSYS` (`-1000`) in `RAX` whenever `-hypervisor` is set or KVM PV features are disabled, and disables silent guest code patching of `VMCALL`/`VMMCALL` opcodes in `emulator_fix_hypercall()`.
+- [x] **Verified Single-Step Trap Flag (`RFLAGS.TF`) & Fixed VMX `MOV SS; CPUID` Double-`#DB`**:
+  - Audited `kvm_skip_emulated_instruction()` and `kvm_deliver_exception_payload()` (confirmed `DR6.BS = 1` with `DR6_RTM` & `DR6_BUS_LOCK` preserved) and patched [`vmx_inject_exception()`](file:///home/robert/gitrepos/xnqs/BarelyMetalLinux/arch/x86/kvm/vmx/vmx.c#L1958-L1979) to fold and clear `GUEST_PENDING_DBG_EXCEPTIONS` when injecting `#DB` after interrupt-shadow clearing so `MOV/POP SS; CPUID` with `TF=1` delivers a single bare-metal-accurate `#DB`.
 
 ---
 

@@ -1,0 +1,5 @@
+0001-KVM-x86-cpuid-Match-bare-metal-out-of-range-CPUID-fa.patch
+0002-KVM-VMX-Support-BIOS-locked-VT-x-disabled-MSR_IA32_F.patch
+0003-KVM-x86-Compensate-unconditional-VM-exit-TSC-overhea.patch
+0004-KVM-x86-msrs-Block-paravirt-MSRs-when-hidden-and-emu.patch
+0005-KVM-x86-Inject-UD-on-disabled-hypercalls-and-fix-VMX.patch
