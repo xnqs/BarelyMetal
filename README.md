@@ -20,7 +20,21 @@
 | :--- | :--- | :--- | :--- |
 | **QEMU Fork** | [`xnqs/qemu`](https://github.com/xnqs/qemu) | Master checklist, hardware profile, CPUID leaves, ACPI/SMBIOS, PCI, NVMe/IDE/SCSI, USB/PS2 | [kvm_antidetection_checklist.md](./kvm_antidetection_checklist.md) |
 | **EDK2 / OVMF Fork** | [`xnqs/edk2`](https://github.com/xnqs/edk2) | Custom UEFI firmware (`QemuFwCfgLib`, OEM strings, `LogoDxe`/`BGRT`, Secure Boot & TPM 2.0) | [ovmf_seabios_hardening.md](./ovmf_seabios_hardening.md) |
-| **Linux Kernel Fork** | [`xnqs/BarelyMetalLinux`](https://github.com/xnqs/BarelyMetalLinux) | `arch/x86/kvm/` patches (`cpuid.c`, `vmx.c`/`svm.c`, `x86.c`) and host OS configuration | [linux_kvm_hardening.md](./linux_kvm_hardening.md) |
+| **Linux Kernel Fork** | [`xnqs/BarelyMetalLinux`](https://github.com/xnqs/BarelyMetalLinux) | `arch/x86/kvm/` patches (`cpuid.c`, `vmx.c`/`svm.c`, `msrs.c`/`x86.c`) and host OS configuration | [linux_kvm_hardening.md](./linux_kvm_hardening.md) · [patches/linux/](./patches/linux/) |
+
+---
+
+## Portable Linux KVM Patcher
+
+To apply the BarelyMetal KVM patches to **any modern Linux kernel (`6.6 LTS` – `7.4+`)** — or emit a zero-fuzz `.patch` for distro builds (Arch `PKGBUILD`, Gentoo, Debian, etc.) — use [`patches/linux/apply-barelymetal-kvm.py`](./patches/linux/apply-barelymetal-kvm.py):
+
+```bash
+./patches/linux/apply-barelymetal-kvm.py --check /path/to/linux
+./patches/linux/apply-barelymetal-kvm.py --apply /path/to/linux
+./patches/linux/apply-barelymetal-kvm.py --emit-patch barelymetal-kvm.patch /path/to/linux
+```
+
+See [`patches/linux/README.md`](./patches/linux/README.md) for full documentation, version auto-detection details, pre-generated patchsets (`v6.6`–`v7.4`), and module parameter tuning.
 
 ---
 
