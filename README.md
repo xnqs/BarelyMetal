@@ -1,6 +1,10 @@
-# BarelyMetal
+<div align="center">
+  <h1>BarelyMetal</h1>
+</div>
 
-![BarelyMetal Logo](logopack/barelymetal-full.png)
+<div align="center">
+  <img src="logopack/barelymetal-full.png" alt="BarelyMetal Logo" width=512px>
+</div>
 
 **BarelyMetal** is the central progress tracker and hardening checklist for a KVM/QEMU bare-metal virtualization & anti-detection stack split across three upstream forks:
 
