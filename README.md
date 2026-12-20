@@ -1,5 +1,7 @@
 # BarelyMetal
 
+![BarelyMetal Logo](logopack/barelymetal-full.png)
+
 **BarelyMetal** is the central progress tracker and hardening checklist for a KVM/QEMU bare-metal virtualization & anti-detection stack split across three upstream forks:
 
 1. **[QEMU](https://github.com/xnqs/qemu)** — Emulated hardware identity, ACPI/SMBIOS defaults, `fw_cfg`, storage/USB/PCI sanitization, and CPUID passthrough.
