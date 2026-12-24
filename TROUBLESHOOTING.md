@@ -4,7 +4,11 @@ Common issues encountered when running Windows guests on the BarelyMetal KVM/QEM
 
 ---
 
-## 1. NVIDIA Laptop / Mobile GPU Error Code 43 When Hiding Hyper-V (`-hypervisor`)
+## 1. Windows "Your device needs to be repaired" when booting / similar errors
+
+This is most probably caused by a QEMU/EDK2 mismatch, due to the `fw-cfg` patches. As such, it is imperative that you are using matching BarelyMetal patched versions of both QEMU and EDK2.
+
+## 2. NVIDIA Laptop / Mobile GPU Error Code 43 When Hiding Hyper-V (`-hypervisor`)
 
 ### Symptoms
 - Your passthrough NVIDIA **Laptop / Mobile GPU** (e.g., RTX 3050 / 3060 / 3070 / 40-series Mobile) works cleanly on an unspoofed VM with Hyper-V enlightenments enabled, **without** a VBIOS dump or special quirks.
@@ -62,7 +66,7 @@ Keep `<feature policy="disable" name="hypervisor"/>` with no `<hyperv>` or `hype
 
 ---
 
-## 2. Looking Glass Stops Working After Hardening
+## 3. Looking Glass Stops Working After Hardening
 
 1. **Downstream of GPU Code 43:** Looking Glass Host captures via DXGI Desktop Duplication, which requires an active WDDM GPU driver. Resolve any GPU Code 43 first (see Section 1 above).
 2. **IVSHMEM PCI Subsystem ID mismatch on fresh driver installs:**
@@ -72,7 +76,7 @@ Keep `<feature policy="disable" name="hypervisor"/>` with no `<hyperv>` or `hype
 
 ---
 
-## 3. Quick Diagnostic Reference
+## 4. Quick Diagnostic Reference
 
 When isolating VFIO/GPU or KVM issues between a stock VM and a hardened VM:
 
