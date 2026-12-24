@@ -71,7 +71,7 @@
 ## 7. PCI / PCIe Bus, Subsystem IDs & VFIO Passthrough
 
 - [x] **Patch Default QEMU PCI Subsystem IDs (`0x1AF4:0x1100`)**: Updated [`pci.h`](file:///home/robert/gitrepos/xnqs/qemu/include/hw/pci/pci.h#L81-L82) to ASUS **`0x1043:0x8694`**.
-- [ ] **VFIO GPU Passthrough**: Bind physical GPU + audio (`multifunction=on`, dumped VBIOS if needed), remove emulated VGA/QXL/virtio-gpu.
+- [ ] **VFIO GPU Passthrough**: Bind physical GPU + audio (`multifunction=on`, dumped VBIOS if needed), remove emulated VGA/QXL/virtio-gpu. *(Laptop/Mobile NVIDIA GPUs hitting Error Code 43 under `-hypervisor`: inject [`ssdt-battery.dsl`](./ssdt-battery.dsl) — see [TROUBLESHOOTING.md](./TROUBLESHOOTING.md#1-nvidia-laptop--mobile-gpu-error-code-43-when-hiding-hyper-v--hypervisor).)*
 - [ ] **PCIe Root Port Link Speed & Width**: Set `speed=16,width=16` on `-device pcie-root-port`.
 - [ ] **Monitor EDID & Audio Endpoint**: Connect real monitor or HDMI/DP EDID dummy plug; avoid Looking Glass `ivshmem` (`1af4:1110`).
 

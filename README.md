@@ -48,3 +48,9 @@ All three forks are kept consistent around a single physical desktop hardware id
 - **`fw_cfg` Signatures**: `"ASUS"` and `"ASUS CFG"` (`0x4153555320434647ULL`) — must match between QEMU and OVMF
 - **Memory (SMBIOS Type 17)**: Samsung DDR5 5600 MT/s (1.1 V)
 - **Storage**: `Samsung SSD 980 PRO 1TB` (`5B2QGXA7`) with realistic SMART telemetry
+
+---
+
+## Troubleshooting
+
+See **[TROUBLESHOOTING.md](./TROUBLESHOOTING.md)** for common VFIO/guest issues and verified fixes — including **NVIDIA Laptop / Mobile GPU Error Code 43** when hiding Hyper-V (`-hypervisor`) via the included ACPI battery SSDT ([`ssdt-battery.dsl`](./ssdt-battery.dsl)), Looking Glass `ivshmem` driver matching, and quick host/guest diagnostics.
