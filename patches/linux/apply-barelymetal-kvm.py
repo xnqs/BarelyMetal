@@ -10,6 +10,9 @@ kernel (6.1 LTS, 6.6 LTS, 6.12 LTS, 6.18 LTS, 7.0 - 7.4+):
   3. Unconditional VM-exit TSC_OFFSET timing compensation & slew recovery
   4. Paravirt MSR blocking (#GP) & hardware telemetry MSR emulation
   5. Hypercall #UD injection (no -ENOSYS / no code patching) & VMX MOV-SS #DB fix
+  6. AMD SVM Ring-3 SVM instruction #GP -> #UD conversion when EFER.SVME=0
+  7. Ring-3 VMCALL PrivUD fix & skip #UD intercept on hidden AMD guests
+  8. AMD SVM native RDPRU exposure (with RdpruMaxInput) & zero disabled 0x8000000A
 
 Usage:
   ./apply-barelymetal-kvm.py --check /path/to/linux
@@ -124,6 +127,69 @@ PATCH_META = {
             "   spurious duplicate #DB on VM-Entry."
         ),
     ),
+    6: (
+        "0006-KVM-SVM-Convert-Ring-3-SVM-instruction-GP-faults-to-.patch",
+        "KVM: SVM: Convert Ring-3 SVM instruction #GP faults to #UD when EFER.SVME=0",
+        (
+            "AMD SVM hardware requires VMCB save.efer.SVME=1 for VMRUN even when the\n"
+            "guest architectural EFER.SVME is clear. As a result, executing SVM\n"
+            "instructions (VMRUN, VMLOAD, VMSAVE, STGI, CLGI, SKINIT, INVLPGA) at\n"
+            "CPL > 0 triggers a hardware #GP(0) privilege check before SVM instruction\n"
+            "intercepts run, whereas bare-metal AMD with EFER.SVME=0 raises #UD.\n"
+            "\n"
+            "Centralize GP_VECTOR interception in svm_recalc_gp_intercept() (called\n"
+            "from svm_set_efer() and svm_recalc_instruction_intercepts()) so #GP is\n"
+            "intercepted when hypervisor presence is hidden and guest EFER.SVME=0,\n"
+            "while never intercepting #GP for SEV guests and leaving regular guests\n"
+            "with CPUID.01H:ECX[31]=1 unaffected.\n"
+            "\n"
+            "Extend svm_get_decoded_instr_exit_code() to recognize STGI, CLGI, SKINIT,\n"
+            "and INVLPGA alongside VMRUN/VMLOAD/VMSAVE, guard gp_interception()\n"
+            "against #GP occurring during event vectoring (SVM_EXITINTINFO_VALID), and\n"
+            "restrict the nested RAX page_address_valid() check to VMRUN/VMLOAD/VMSAVE."
+        ),
+    ),
+    7: (
+        "0007-KVM-x86-Raise-UD-on-Ring-3-VMCALL-and-skip-UD-interc.patch",
+        "KVM: x86: Raise #UD on Ring-3 VMCALL and skip #UD intercept on hidden AMD guests",
+        (
+            "Executing VMCALL (0F 01 C1) at CPL > 0 on an AMD host triggers #UD and\n"
+            "enters KVM's x86 instruction emulator via ud_interception(). Because\n"
+            "group7_rm0[1] (VMCALL) used the Priv flag without PrivUD, the emulator\n"
+            "injected #GP(0) at CPL > 0 before reaching em_hypercall().\n"
+            "\n"
+            "1. Add PrivUD alongside Priv on VMCALL (group7_rm0[1]) in emulate.c so\n"
+            "   Ring-3 VMCALL raises #UD instead of #GP(0) whenever #UD emulation runs\n"
+            "   (on both AMD and Intel hosts), leaving VMMCALL untouched.\n"
+            "2. Export force_emulation_prefix for KVM internal use and clear UD_VECTOR\n"
+            "   interception in svm_recalc_ud_intercept() when hypervisor presence is\n"
+            "   hidden on a same-vendor AMD guest whose host natively supports MOVBE\n"
+            "   and RDPID (and forced emulation prefix is disabled), allowing hardware\n"
+            "   to deliver #UD natively with zero VM-Exit overhead."
+        ),
+    ),
+    8: (
+        "0008-KVM-SVM-Expose-native-RDPRU-and-zero-disabled-SVM-le.patch",
+        "KVM: SVM: Expose native RDPRU and zero disabled SVM leaf 0x8000000A",
+        (
+            "Physical AMD Zen 2/3/4/5 processors advertise X86_FEATURE_RDPRU in\n"
+            "CPUID 0x80000008:EBX[4] along with RdpruMaxInput in EDX[23:16] and\n"
+            "execute RDPRU natively at Ring 3. Stock KVM intercepts RDPRU\n"
+            "unconditionally and hides the capability from userspace.\n"
+            "\n"
+            "1. Register X86_FEATURE_RDPRU as a vendor feature in CPUID_8000_0008_EBX\n"
+            "   and advertise it in svm_set_cpu_caps() when host-supported, gated on a\n"
+            "   new kvm_amd module parameter 'rdpru' (default 1).\n"
+            "2. Preserve CPUID 0x80000008:EDX[23:16] (RdpruMaxInput) in\n"
+            "   __do_cpuid_func() when X86_FEATURE_RDPRU is supported, and toggle\n"
+            "   INTERCEPT_RDPRU per-vCPU in svm_recalc_instruction_intercepts() based\n"
+            "   on guest CPUID so RDPRU executes natively when exposed and traps with\n"
+            "   #UD when disabled.\n"
+            "3. Explicitly treat leaf 0x8000000A as absent in kvm_cpuid() when the\n"
+            "   guest does not advertise X86_FEATURE_SVM, preventing stale SVM\n"
+            "   revision/NASID entries from leaking to guests with SVM disabled."
+        ),
+    ),
 }
 
 
@@ -160,11 +226,17 @@ class KernelEnv:
         vmx_c = (root / "arch/x86/kvm/vmx/vmx.c").read_text()
         svm_c = (root / "arch/x86/kvm/svm/svm.c").read_text()
         cpuid_h = (root / "arch/x86/kvm/cpuid.h").read_text()
+        cpuid_c = (root / "arch/x86/kvm/cpuid.c").read_text()
+        x86_c = (root / "arch/x86/kvm/x86.c").read_text()
 
         self.has_guest_tsc_protected = "guest_tsc_protected" in kvm_host
         self.has_vt_get_exit_reason = "vt_get_exit_reason" in vmx_c
         self.has_guest_cpu_cap_has = "guest_cpu_cap_has" in cpuid_h
         self.has_svm_is_vmrun_failure = "svm_is_vmrun_failure" in svm_c
+        self.has_is_sev_guest = "is_sev_guest(" in svm_c
+        self.has_svm_decoded_helper = "svm_get_decoded_instr_exit_code(" in svm_c
+        self.has_kvm_internal_export = "EXPORT_SYMBOL_FOR_KVM_INTERNAL" in x86_c
+        self.has_vendor_f_cpuid = "#define VENDOR_F(" in cpuid_c
 
     def summary(self) -> str:
         return (
@@ -172,7 +244,9 @@ class KernelEnv:
             f"vt_get_exit_reason={self.has_vt_get_exit_reason}, "
             f"guest_tsc_protected={self.has_guest_tsc_protected}, "
             f"guest_cpu_cap_has={self.has_guest_cpu_cap_has}, "
-            f"svm_is_vmrun_failure={self.has_svm_is_vmrun_failure}"
+            f"svm_is_vmrun_failure={self.has_svm_is_vmrun_failure}, "
+            f"is_sev_guest={self.has_is_sev_guest}, "
+            f"kvm_internal_export={self.has_kvm_internal_export}"
         )
 
 
@@ -894,12 +968,501 @@ def apply_patch_5(env: KernelEnv, files: Dict[str, str]) -> None:
         files[vmx_rel] = vmx
 
 
+def apply_patch_6(env: KernelEnv, files: Dict[str, str]) -> None:
+    ensure_kvm_guest_has_hypervisor(files)
+
+    svm_rel = "arch/x86/kvm/svm/svm.c"
+    svm = files[svm_rel]
+    if "svm_recalc_gp_intercept(" in svm:
+        return
+
+    sev_expr = (
+        "is_sev_guest(vcpu)" if env.has_is_sev_guest else "sev_guest(vcpu->kvm)"
+    )
+
+    gp_helper = (
+        "static void svm_recalc_gp_intercept(struct kvm_vcpu *vcpu)\n"
+        "{\n"
+        "\tstruct vcpu_svm *svm = to_svm(vcpu);\n"
+        "\tbool intercept;\n"
+        "\n"
+        "\t/*\n"
+        "\t * Never intercept #GP for SEV guests, as KVM cannot decrypt guest\n"
+        "\t * memory to inspect the faulting instruction.\n"
+        "\t */\n"
+        f"\tif ({sev_expr}) {{\n"
+        "\t\tclr_exception_intercept(svm, GP_VECTOR);\n"
+        "\t\treturn;\n"
+        "\t}\n"
+        "\n"
+        "\t/*\n"
+        "\t * Intercept #GP when needed for VMware backdoor, for the nested SVM\n"
+        "\t * #GP erratum (EFER.SVME=1), or when hypervisor presence is hidden and\n"
+        "\t * guest EFER.SVME=0 so Ring-3 SVM instructions fault with #UD instead\n"
+        "\t * of leaking hardware #GP(0) from VMCB's forced EFER.SVME=1.\n"
+        "\t */\n"
+        "\tintercept = enable_vmware_backdoor ||\n"
+        "\t\t    ((vcpu->arch.efer & EFER_SVME) ?\n"
+        "\t\t     svm_gp_erratum_intercept :\n"
+        "\t\t     !kvm_guest_has_hypervisor(vcpu));\n"
+        "\n"
+        "\tif (intercept)\n"
+        "\t\tset_exception_intercept(svm, GP_VECTOR);\n"
+        "\telse\n"
+        "\t\tclr_exception_intercept(svm, GP_VECTOR);\n"
+        "}\n\n"
+    )
+
+    svm = replace_once(
+        svm,
+        "int svm_set_efer(struct kvm_vcpu *vcpu, u64 efer)\n",
+        gp_helper + "int svm_set_efer(struct kvm_vcpu *vcpu, u64 efer)\n",
+        "svm.c insert svm_recalc_gp_intercept before svm_set_efer",
+    )
+
+    svm = regex_replace_once(
+        svm,
+        r"(int svm_set_efer\(struct kvm_vcpu \*vcpu, u64 efer\).*?)\n\t\t\t/\* #GP intercept is still needed for vmware backdoor \*/\n\t\t\tif \(!enable_vmware_backdoor\)\n\t\t\t\tclr_exception_intercept\(svm, GP_VECTOR\);\n",
+        lambda m: m.group(1) + "\n",
+        "svm.c svm_set_efer remove old clr GP_VECTOR",
+        flags=re.S,
+    )
+
+    svm = regex_replace_once(
+        svm,
+        r"(int svm_set_efer\(struct kvm_vcpu \*vcpu, u64 efer\).*?)\n\n\t\t\t/\*\n\t\t\t \* Never intercept #GP for SEV guests,[^\n]*\n\t\t\t \* decrypt guest memory to workaround the erratum\.\n\t\t\t \*/\n\t\t\tif \(svm_gp_erratum_intercept && ![^\n]+\)\n\t\t\t\tset_exception_intercept\(svm, GP_VECTOR\);\n\t\t\}\n\n",
+        lambda m: m.group(1) + "\n\t\t}\n\n\t\tsvm_recalc_gp_intercept(vcpu);\n",
+        "svm.c svm_set_efer call svm_recalc_gp_intercept",
+        flags=re.S,
+    )
+
+    if "\tif (kvm_need_rdpmc_intercept(vcpu))" in svm:
+        svm = replace_once(
+            svm,
+            "\tif (kvm_need_rdpmc_intercept(vcpu))",
+            "\tsvm_recalc_gp_intercept(vcpu);\n\n\tif (kvm_need_rdpmc_intercept(vcpu))",
+            "svm.c svm_recalc_instruction_intercepts call svm_recalc_gp_intercept",
+        )
+    else:
+        svm = regex_replace_once(
+            svm,
+            r"(static void svm_recalc_instruction_intercepts\(struct kvm_vcpu \*vcpu\)\n\{.*?\n)(\})",
+            lambda m: m.group(1) + "\n\tsvm_recalc_gp_intercept(vcpu);\n" + m.group(2),
+            "svm.c svm_recalc_instruction_intercepts append svm_recalc_gp_intercept",
+            flags=re.S,
+        )
+
+    if env.has_svm_decoded_helper:
+        svm = replace_once(
+            svm,
+            "\tBUILD_BUG_ON(!SVM_EXIT_VMRUN || !SVM_EXIT_VMLOAD || !SVM_EXIT_VMSAVE);\n"
+            "\n"
+            "\tswitch (ctxt->modrm) {\n"
+            "\tcase 0xd8: /* VMRUN */\n"
+            "\t\treturn SVM_EXIT_VMRUN;\n"
+            "\tcase 0xda: /* VMLOAD */\n"
+            "\t\treturn SVM_EXIT_VMLOAD;\n"
+            "\tcase 0xdb: /* VMSAVE */\n"
+            "\t\treturn SVM_EXIT_VMSAVE;\n"
+            "\tdefault:\n"
+            "\t\tbreak;\n"
+            "\t}",
+            "\tBUILD_BUG_ON(!SVM_EXIT_VMRUN || !SVM_EXIT_VMLOAD || !SVM_EXIT_VMSAVE ||\n"
+            "\t\t     !SVM_EXIT_STGI || !SVM_EXIT_CLGI || !SVM_EXIT_SKINIT ||\n"
+            "\t\t     !SVM_EXIT_INVLPGA);\n"
+            "\n"
+            "\tswitch (ctxt->modrm) {\n"
+            "\tcase 0xd8: /* VMRUN */\n"
+            "\t\treturn SVM_EXIT_VMRUN;\n"
+            "\tcase 0xda: /* VMLOAD */\n"
+            "\t\treturn SVM_EXIT_VMLOAD;\n"
+            "\tcase 0xdb: /* VMSAVE */\n"
+            "\t\treturn SVM_EXIT_VMSAVE;\n"
+            "\tcase 0xdc: /* STGI */\n"
+            "\t\treturn SVM_EXIT_STGI;\n"
+            "\tcase 0xdd: /* CLGI */\n"
+            "\t\treturn SVM_EXIT_CLGI;\n"
+            "\tcase 0xde: /* SKINIT */\n"
+            "\t\treturn SVM_EXIT_SKINIT;\n"
+            "\tcase 0xdf: /* INVLPGA */\n"
+            "\t\treturn SVM_EXIT_INVLPGA;\n"
+            "\tdefault:\n"
+            "\t\tbreak;\n"
+            "\t}",
+            "svm.c svm_get_decoded_instr_exit_code extend SVM opcodes",
+        )
+        svm = replace_once(
+            svm,
+            "/*\n"
+            " * #GP handling code. Note that #GP can be triggered under the following two\n"
+            " * cases:\n"
+            " *   1) SVM VM-related instructions (VMRUN/VMSAVE/VMLOAD) that trigger #GP on\n"
+            " *      some AMD CPUs when EAX of these instructions are in the reserved memory\n"
+            " *      regions (e.g. SMM memory on host).\n"
+            " *   2) VMware backdoor\n"
+            " */\n"
+            "static int gp_interception(struct kvm_vcpu *vcpu)\n"
+            "{\n"
+            "\tstruct vcpu_svm *svm = to_svm(vcpu);\n"
+            "\tu32 error_code = svm->vmcb->control.exit_info_1;\n"
+            "\tu64 svm_exit_code;\n"
+            "\n"
+            "\t/* Both #GP cases have zero error_code */\n"
+            "\tif (error_code)\n"
+            "\t\tgoto reinject;",
+            "/*\n"
+            " * #GP handling code. Note that #GP can be triggered under the following cases:\n"
+            " *   1) SVM VM-related instructions (VMRUN/VMSAVE/VMLOAD) that trigger #GP on\n"
+            " *      some AMD CPUs when EAX of these instructions are in the reserved memory\n"
+            " *      regions (e.g. SMM memory on host).\n"
+            " *   2) SVM instructions (VMRUN/VMLOAD/VMSAVE/STGI/CLGI/SKINIT/INVLPGA)\n"
+            " *      executed at CPL > 0 while guest EFER.SVME=0 (hardware forces SVME=1 in\n"
+            " *      the VMCB and raises #GP(0) instead of #UD).\n"
+            " *   3) VMware backdoor\n"
+            " */\n"
+            "static int gp_interception(struct kvm_vcpu *vcpu)\n"
+            "{\n"
+            "\tstruct vcpu_svm *svm = to_svm(vcpu);\n"
+            "\tu32 error_code = svm->vmcb->control.exit_info_1;\n"
+            "\tu64 svm_exit_code;\n"
+            "\n"
+            "\t/* Handled #GP cases all have zero error_code */\n"
+            "\tif (error_code)\n"
+            "\t\tgoto reinject;\n"
+            "\n"
+            "\t/* Do not inspect RIP if #GP occurred while vectoring another event. */\n"
+            "\tif (svm->vmcb->control.exit_int_info & SVM_EXITINTINFO_VALID)\n"
+            "\t\tgoto reinject;",
+            "svm.c gp_interception vectoring guard",
+        )
+        svm = replace_once(
+            svm,
+            "\t\tif (!page_address_valid(vcpu, kvm_rax_read(vcpu)))\n"
+            "\t\t\tgoto reinject;",
+            "\t\tif ((svm_exit_code == SVM_EXIT_VMRUN ||\n"
+            "\t\t     svm_exit_code == SVM_EXIT_VMLOAD ||\n"
+            "\t\t     svm_exit_code == SVM_EXIT_VMSAVE) &&\n"
+            "\t\t    !page_address_valid(vcpu, kvm_rax_read(vcpu)))\n"
+            "\t\t\tgoto reinject;",
+            "svm.c gp_interception restrict page_address_valid",
+        )
+    else:
+        svm = regex_replace_once(
+            svm,
+            r"(static int gp_interception\(struct kvm_vcpu \*vcpu\).*?\tif \(error_code\)\n\t\tgoto reinject;\n)",
+            lambda m: (
+                m.group(1)
+                + "\n\t/* Do not inspect RIP if #GP occurred while vectoring another event. */\n"
+                "\tif (svm->vmcb->control.exit_int_info & SVM_EXITINTINFO_VALID)\n"
+                "\t\tgoto reinject;\n"
+            ),
+            "svm.c legacy gp_interception vectoring guard",
+            flags=re.S,
+        )
+        svm = regex_replace_once(
+            svm,
+            r"(\t/\* All SVM instructions are 0F 01 \[D8-DF\] \*/|\tif \(ctxt->b == 0x1 && ctxt->opcode_len == 2\))",
+            lambda m: m.group(1),
+            "svm.c legacy gp_interception sanity check",
+        )
+        svm = regex_replace_once(
+            svm,
+            r"(case 0xdb: /\* VMSAVE \*/\n\t\t\t[^\n]+\n)",
+            lambda m: (
+                m.group(1)
+                + "\t\tcase 0xdc: /* STGI */\n"
+                "\t\t\treturn svm_invoke_exit_handler(vcpu, SVM_EXIT_STGI);\n"
+                "\t\tcase 0xdd: /* CLGI */\n"
+                "\t\t\treturn svm_invoke_exit_handler(vcpu, SVM_EXIT_CLGI);\n"
+                "\t\tcase 0xde: /* SKINIT */\n"
+                "\t\t\treturn svm_invoke_exit_handler(vcpu, SVM_EXIT_SKINIT);\n"
+                "\t\tcase 0xdf: /* INVLPGA */\n"
+                "\t\t\treturn svm_invoke_exit_handler(vcpu, SVM_EXIT_INVLPGA);\n"
+            ),
+            "svm.c legacy gp_interception extend SVM opcodes",
+        )
+
+    files[svm_rel] = svm
+
+
+def apply_patch_7(env: KernelEnv, files: Dict[str, str]) -> None:
+    ensure_kvm_guest_has_hypervisor(files)
+
+    # 1. arch/x86/kvm/emulate.c
+    emul_rel = "arch/x86/kvm/emulate.c"
+    emul = files[emul_rel]
+    if "Priv | PrivUD | EmulateOnUD" not in emul:
+        emul = regex_replace_once(
+            emul,
+            r"I\(SrcNone \| Priv \| EmulateOnUD,\s+em_hypercall\),",
+            "I(SrcNone | Priv | PrivUD | EmulateOnUD, em_hypercall),",
+            "emulate.c group7_rm0 VMCALL PrivUD",
+        )
+        files[emul_rel] = emul
+
+    # 2. arch/x86/kvm/x86.c
+    xc_rel = "arch/x86/kvm/x86.c"
+    xc = files[xc_rel]
+    export_macro = (
+        "EXPORT_SYMBOL_FOR_KVM_INTERNAL"
+        if env.has_kvm_internal_export
+        else "EXPORT_SYMBOL_GPL"
+    )
+    fep_type = "int"
+    m_fep = re.search(
+        r"static (bool|int) __read_mostly force_emulation_prefix;\n"
+        r"module_param\(force_emulation_prefix, (bool|int), ([^)]+)\);",
+        xc,
+    )
+    if m_fep:
+        fep_type = m_fep.group(1)
+        xc = replace_once(
+            xc,
+            m_fep.group(0),
+            f"{m_fep.group(1)} __read_mostly force_emulation_prefix;\n"
+            f"module_param(force_emulation_prefix, {m_fep.group(2)}, {m_fep.group(3)});\n"
+            f"{export_macro}(force_emulation_prefix);",
+            "x86.c export force_emulation_prefix",
+        )
+        files[xc_rel] = xc
+    else:
+        m_existing = re.search(
+            r"\b(bool|int) __read_mostly force_emulation_prefix;", xc
+        )
+        if m_existing:
+            fep_type = m_existing.group(1)
+
+    # 3. arch/x86/kvm/x86.h
+    xh_rel = "arch/x86/kvm/x86.h"
+    xh = files[xh_rel]
+    if "force_emulation_prefix;" not in xh:
+        xh = replace_once(
+            xh,
+            "extern bool enable_vmware_backdoor;",
+            f"extern bool enable_vmware_backdoor;\nextern {fep_type} force_emulation_prefix;",
+            "x86.h extern force_emulation_prefix",
+        )
+        files[xh_rel] = xh
+
+    # 4. arch/x86/kvm/svm/svm.c
+    svm_rel = "arch/x86/kvm/svm/svm.c"
+    svm = files[svm_rel]
+    if "svm_recalc_ud_intercept(" not in svm:
+        sev_expr = (
+            "is_sev_guest(vcpu)" if env.has_is_sev_guest else "sev_guest(vcpu->kvm)"
+        )
+        ud_helper = (
+            "static void svm_recalc_ud_intercept(struct kvm_vcpu *vcpu)\n"
+            "{\n"
+            "\tstruct vcpu_svm *svm = to_svm(vcpu);\n"
+            "\n"
+            f"\tif ({sev_expr}) {{\n"
+            "\t\tclr_exception_intercept(svm, UD_VECTOR);\n"
+            "\t\treturn;\n"
+            "\t}\n"
+            "\n"
+            "\t/*\n"
+            "\t * When hypervisor presence is hidden on a same-vendor AMD guest whose\n"
+            "\t * host natively supports MOVBE and RDPID (and forced emulation prefix\n"
+            "\t * is disabled), no #UD instruction emulation is needed.  Clearing the\n"
+            "\t * #UD intercept lets hardware deliver #UD natively without a VM-Exit.\n"
+            "\t */\n"
+            "\tif (!kvm_guest_has_hypervisor(vcpu) &&\n"
+            "\t    guest_cpuid_is_amd_compatible(vcpu) &&\n"
+            "\t    boot_cpu_has(X86_FEATURE_MOVBE) &&\n"
+            "\t    boot_cpu_has(X86_FEATURE_RDPID) &&\n"
+            "\t    !READ_ONCE(force_emulation_prefix))\n"
+            "\t\tclr_exception_intercept(svm, UD_VECTOR);\n"
+            "\telse\n"
+            "\t\tset_exception_intercept(svm, UD_VECTOR);\n"
+            "}\n\n"
+        )
+        anchor_comment = (
+            "/* Evaluate instruction intercepts that depend on guest CPUID features. */\n"
+            "static void svm_recalc_instruction_intercepts("
+        )
+        if anchor_comment in svm:
+            svm = replace_once(
+                svm,
+                anchor_comment,
+                ud_helper + anchor_comment,
+                "svm.c insert svm_recalc_ud_intercept",
+            )
+        else:
+            svm = replace_once(
+                svm,
+                "static void svm_recalc_instruction_intercepts(",
+                ud_helper + "static void svm_recalc_instruction_intercepts(",
+                "svm.c insert svm_recalc_ud_intercept fallback",
+            )
+
+        if "\tsvm_recalc_gp_intercept(vcpu);\n\n\tif (kvm_need_rdpmc_intercept(vcpu))" in svm:
+            svm = replace_once(
+                svm,
+                "\tsvm_recalc_gp_intercept(vcpu);\n\n\tif (kvm_need_rdpmc_intercept(vcpu))",
+                "\tsvm_recalc_gp_intercept(vcpu);\n"
+                "\tsvm_recalc_ud_intercept(vcpu);\n\n"
+                "\tif (kvm_need_rdpmc_intercept(vcpu))",
+                "svm.c call svm_recalc_ud_intercept after gp",
+            )
+        elif "\tif (kvm_need_rdpmc_intercept(vcpu))" in svm:
+            svm = replace_once(
+                svm,
+                "\tif (kvm_need_rdpmc_intercept(vcpu))",
+                "\tsvm_recalc_ud_intercept(vcpu);\n\n\tif (kvm_need_rdpmc_intercept(vcpu))",
+                "svm.c call svm_recalc_ud_intercept before rdpmc",
+            )
+        else:
+            svm = regex_replace_once(
+                svm,
+                r"(static void svm_recalc_instruction_intercepts\(struct kvm_vcpu \*vcpu\)\n\{.*?\n)(\})",
+                lambda m: m.group(1) + "\tsvm_recalc_ud_intercept(vcpu);\n" + m.group(2),
+                "svm.c append svm_recalc_ud_intercept",
+                flags=re.S,
+            )
+        files[svm_rel] = svm
+
+
+def apply_patch_8(env: KernelEnv, files: Dict[str, str]) -> None:
+    has_svm_expr = (
+        "guest_cpu_cap_has(vcpu, X86_FEATURE_SVM)"
+        if env.has_guest_cpu_cap_has
+        else "guest_cpuid_has(vcpu, X86_FEATURE_SVM)"
+    )
+    has_rdpru_expr = (
+        "guest_cpu_cap_has(vcpu, X86_FEATURE_RDPRU)"
+        if env.has_guest_cpu_cap_has
+        else "guest_cpuid_has(vcpu, X86_FEATURE_RDPRU)"
+    )
+
+    # 1. arch/x86/kvm/cpuid.c
+    cpuid_rel = "arch/x86/kvm/cpuid.c"
+    cpuid = files[cpuid_rel]
+    if "X86_FEATURE_RDPRU" not in cpuid:
+        if env.has_vendor_f_cpuid:
+            cpuid = replace_once(
+                cpuid,
+                "\t\tF(CLZERO),\n"
+                "\t\tF(XSAVEERPTR),\n"
+                "\t\tF(WBNOINVD),",
+                "\t\tF(CLZERO),\n"
+                "\t\tF(XSAVEERPTR),\n"
+                "\t\tVENDOR_F(RDPRU),\n"
+                "\t\tF(WBNOINVD),",
+                "cpuid.c CPUID_8000_0008_EBX VENDOR_F(RDPRU)",
+            )
+
+        cpuid = regex_replace_once(
+            cpuid,
+            r"(case 0x80000008: \{.*?\n)\t\tentry->edx = 0;\n",
+            lambda m: (
+                m.group(1)
+                + "\t\tif (kvm_cpu_cap_has(X86_FEATURE_RDPRU))\n"
+                "\t\t\tentry->edx &= GENMASK(23, 16);\n"
+                "\t\telse\n"
+                "\t\t\tentry->edx = 0;\n"
+            ),
+            "cpuid.c 0x80000008 preserve RdpruMaxInput in EDX[23:16]",
+            flags=re.S,
+        )
+
+    if "function == 0x8000000a" not in cpuid:
+        patch1_block = (
+            "\tif (!exact_only &&\n"
+            "\t    function >= 0x40000000 && function <= 0x4fffffff &&\n"
+            "\t    !kvm_guest_has_hypervisor(vcpu))\n"
+            "\t\tentry = NULL;\n"
+            "\telse\n"
+            "\t\tentry = kvm_find_cpuid_entry_index(vcpu, function, index);"
+        )
+        if patch1_block in cpuid:
+            cpuid = replace_once(
+                cpuid,
+                patch1_block,
+                "\tif (!exact_only &&\n"
+                "\t    ((function >= 0x40000000 && function <= 0x4fffffff &&\n"
+                "\t      !kvm_guest_has_hypervisor(vcpu)) ||\n"
+                "\t     (function == 0x8000000a &&\n"
+                f"\t      !{has_svm_expr})))\n"
+                "\t\tentry = NULL;\n"
+                "\telse\n"
+                "\t\tentry = kvm_find_cpuid_entry_index(vcpu, function, index);",
+                "cpuid.c kvm_cpuid zero disabled 0x8000000A (with patch 1)",
+            )
+        else:
+            cpuid = replace_once(
+                cpuid,
+                "\tentry = kvm_find_cpuid_entry_index(vcpu, function, index);\n"
+                "\texact = !!entry;",
+                "\tif (!exact_only && function == 0x8000000a &&\n"
+                f"\t    !{has_svm_expr})\n"
+                "\t\tentry = NULL;\n"
+                "\telse\n"
+                "\t\tentry = kvm_find_cpuid_entry_index(vcpu, function, index);\n"
+                "\texact = !!entry;",
+                "cpuid.c kvm_cpuid zero disabled 0x8000000A (standalone)",
+            )
+    files[cpuid_rel] = cpuid
+
+    # 2. arch/x86/kvm/svm/svm.c
+    svm_rel = "arch/x86/kvm/svm/svm.c"
+    svm = files[svm_rel]
+    if "X86_FEATURE_RDPRU" not in svm:
+        rdpru_param = (
+            "\n\nstatic bool __ro_after_init rdpru = true;\n"
+            "module_param(rdpru, bool, 0444);"
+        )
+        if "module_param(pml, bool, 0444);" in svm:
+            svm = replace_once(
+                svm,
+                "module_param(pml, bool, 0444);",
+                "module_param(pml, bool, 0444);" + rdpru_param,
+                "svm.c rdpru module_param after pml",
+            )
+        else:
+            svm = regex_replace_once(
+                svm,
+                r"(module_param\((?:vnmi|vgif), (?:bool|int), [^)]+\);)",
+                lambda m: m.group(1) + rdpru_param,
+                "svm.c rdpru module_param fallback",
+            )
+
+        svm = regex_replace_once(
+            svm,
+            r"(\tif \(kvm_cpu_cap_has\(X86_FEATURE_RDTSCP\)\) \{\n\t\tif \([^\n]+X86_FEATURE_RDTSCP\)\)\n\t\t\tsvm_clr_intercept\(svm, INTERCEPT_RDTSCP\);\n\t\telse\n\t\t\tsvm_set_intercept\(svm, INTERCEPT_RDTSCP\);\n\t\})",
+            lambda m: (
+                m.group(1)
+                + "\n\n"
+                "\tif (kvm_cpu_cap_has(X86_FEATURE_RDPRU)) {\n"
+                f"\t\tif ({has_rdpru_expr})\n"
+                "\t\t\tsvm_clr_intercept(svm, INTERCEPT_RDPRU);\n"
+                "\t\telse\n"
+                "\t\t\tsvm_set_intercept(svm, INTERCEPT_RDPRU);\n"
+                "\t}"
+            ),
+            "svm.c svm_recalc_instruction_intercepts INTERCEPT_RDPRU",
+        )
+
+        svm = replace_once(
+            svm,
+            "\t/* CPUID 0x80000008 */\n",
+            "\t/* CPUID 0x80000008 */\n"
+            "\tif (rdpru)\n"
+            "\t\tkvm_cpu_cap_check_and_set(X86_FEATURE_RDPRU);\n",
+            "svm.c svm_set_cpu_caps X86_FEATURE_RDPRU",
+        )
+        files[svm_rel] = svm
+
+
 PATCH_FUNCS = {
     1: apply_patch_1,
     2: apply_patch_2,
     3: apply_patch_3,
     4: apply_patch_4,
     5: apply_patch_5,
+    6: apply_patch_6,
+    7: apply_patch_7,
+    8: apply_patch_8,
 }
 
 
@@ -929,6 +1492,7 @@ def load_target_files(root: Path, env: KernelEnv) -> Dict[str, str]:
         "arch/x86/include/asm/kvm_host.h",
         "arch/x86/kvm/cpuid.h",
         "arch/x86/kvm/cpuid.c",
+        "arch/x86/kvm/emulate.c",
         "arch/x86/kvm/x86.h",
         "arch/x86/kvm/x86.c",
         "arch/x86/kvm/vmx/vmx.c",
@@ -949,7 +1513,7 @@ def parse_patch_list(raw: str) -> List[int]:
     nums = [int(x.strip()) for x in raw.split(",") if x.strip()]
     for n in nums:
         if n not in PATCH_FUNCS:
-            raise ValueError(f"Invalid patch number: {n} (expected 1..5)")
+            raise ValueError(f"Invalid patch number: {n} (expected 1..8)")
     return nums
 
 
@@ -981,12 +1545,12 @@ def main() -> int:
         "--emit-series",
         type=Path,
         metavar="DIR",
-        help="Generate numbered 0001..0005 .patch files and a series file",
+        help="Generate numbered 0001..0008 .patch files and a series file",
     )
     parser.add_argument(
         "--patches",
-        default="1,2,3,4,5",
-        help="Comma-separated subset of patches to process (default: 1,2,3,4,5)",
+        default="1,2,3,4,5,6,7,8",
+        help="Comma-separated subset of patches to process (default: 1,2,3,4,5,6,7,8)",
     )
     args = parser.parse_args()
 
