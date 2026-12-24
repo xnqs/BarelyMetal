@@ -53,4 +53,4 @@ All three forks are kept consistent around a single physical desktop hardware id
 
 ## Troubleshooting
 
-See **[TROUBLESHOOTING.md](./TROUBLESHOOTING.md)** for common VFIO/guest issues and verified fixes — including **NVIDIA Laptop / Mobile GPU Error Code 43** when hiding Hyper-V (`-hypervisor`) via the included ACPI battery SSDT ([`ssdt-battery.dsl`](./ssdt-battery.dsl)), Looking Glass `ivshmem` driver matching, and quick host/guest diagnostics.
+See **[TROUBLESHOOTING.md](./TROUBLESHOOTING.md)** for common VFIO/guest issues and verified fixes — including **NVIDIA Laptop / Mobile GPU Error Code 43** when hiding Hyper-V (`-hypervisor`) via the included ACPI battery SSDT ([`ssdt-battery.dsl`](./ssdt-battery.dsl)), Looking Glass `ivshmem` driver matching and SPICE UUID mismatches with raw SMBIOS DMI dumps, and quick host/guest diagnostics.

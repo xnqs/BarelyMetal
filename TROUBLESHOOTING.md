@@ -73,6 +73,51 @@ Keep `<feature policy="disable" name="hypervisor"/>` with no `<hyperv>` or `hype
    - The patched QEMU build replaces the default Red Hat PCI subsystem ID (`0x1AF4:0x1100`) with ASUS (`0x1043:0x8694`), changing the `ivshmem-plain` Hardware ID from `PCI\VEN_1AF4&DEV_1110&SUBSYS_11001AF4&REV_01` to `SUBSYS_86941043`.
    - The signed `virtio-win` `ivshmem.inf` explicitly matches `SUBSYS_11001AF4`, so on a fresh Windows install it may appear as an unmatched `PCI standard RAM Controller`.
    - **Workaround (testing only):** Manually bind the signed `IVSHMEM Device` driver via Device Manager (*Update Driver → Browse → Let me pick*), or override `subsystem_vendor_id`/`subsystem_id` back to `0x1af4`/`0x1100` on the `ivshmem` device class in QEMU. For final bare-metal parity, remove `ivshmem` entirely and use a physical monitor or HDMI/DP EDID dummy plug (see [kvm_antidetection_checklist.md](./kvm_antidetection_checklist.md#7-pci--pcie-bus-subsystem-ids--vfio-passthrough)).
+3. **SPICE input stops working (`"You have connected SPICE to the wrong guest. Input will not function until this is corrected"`) when loading a raw SMBIOS DMI dump (`-smbios file=...`):**
+   - **Root Cause:** Looking Glass validates that its SPICE session matches the VM it is capturing over IVSHMEM by comparing two UUIDs:
+     - **Guest UUID (IVSHMEM):** Read by the Looking Glass Host inside the VM from the **SMBIOS Type 1 (System Information)** table.
+     - **SPICE UUID (QEMU):** Advertised by QEMU's SPICE server from libvirt's domain `<uuid>` (`-uuid`).
+     - Passing a raw host DMI dump via `<qemu:arg value="-smbios"/><qemu:arg value="file=/var/lib/libvirt/qemu/dmi_dump"/>` injects the host's physical Type 1 UUID into the guest instead of libvirt's `<uuid>`, causing the two UUIDs to disagree and Looking Glass to disable SPICE input.
+   - **Fix A — Patch the Type 1 UUID inside `dmi_dump` to match your VM's `<uuid>` (recommended for full DMI dumps):**
+     Keeps all extra physical SMBIOS tables (Types 7–9, 22, 26–28, 41, OEM 128+) while preserving your VM's existing libvirt `<uuid>`.
+     ```bash
+     # 1. Find your exact VM name and back up the DMI dump
+     virsh -c qemu:///system list --all
+     sudo cp /var/lib/libvirt/qemu/dmi_dump /var/lib/libvirt/qemu/dmi_dump.bak
+
+     # 2. Replace win11 with your actual VM name (no angle brackets)
+     VM_NAME="win11"
+     VM_UUID=$(virsh -c qemu:///system domuuid "$VM_NAME")
+     HOST_UUID=$(sudo dmidecode -s system-uuid)
+
+     # 3. Verify neither UUID is empty, then patch the SMBIOS 2.6+ mixed-endian UUID bytes
+     echo "VM_UUID:   $VM_UUID"
+     echo "HOST_UUID: $HOST_UUID"
+     sudo python3 -c "
+     import uuid, pathlib
+     p = pathlib.Path('/var/lib/libvirt/qemu/dmi_dump')
+     data = bytearray(p.read_bytes())
+     old = uuid.UUID('$HOST_UUID').bytes_le
+     new = uuid.UUID('$VM_UUID').bytes_le
+     idx = data.find(old)
+     assert idx != -1, 'Host UUID not found in dmi_dump (try .bytes instead of .bytes_le)'
+     data[idx:idx+16] = new
+     p.write_bytes(data)
+     print(f'Patched UUID at offset {idx}')
+     "
+     ```
+     *(If the assertion fails or Looking Glass still reports a mismatch on older/quirky OEM firmware, retry with big-endian `.bytes` instead of `.bytes_le`. Make sure `<smbios mode="host"/>` is **not** also set in `<os>`, as QEMU will refuse to boot when both `mode="host"` and `-smbios file=...` provide overlapping table types.)*
+   - **Fix B — Match libvirt's `<uuid>` to the host's SMBIOS UUID:**
+     If you prefer leaving `dmi_dump` unmodified (note that libvirt only allows one defined VM per `<uuid>`), export the XML, undefine while keeping UEFI NVRAM, replace `<uuid>` with `sudo dmidecode -s system-uuid | tr '[:upper:]' '[:lower:]'`, and redefine:
+     ```bash
+     virsh -c qemu:///system dumpxml <vm-name> > /tmp/vm.xml
+     # Edit <uuid>...</uuid> in /tmp/vm.xml to match the lowercase host system-uuid
+     virsh -c qemu:///system undefine <vm-name> --keep-nvram
+     virsh -c qemu:///system define /tmp/vm.xml
+     rm /tmp/vm.xml
+     ```
+   - **Fix C — Use libvirt `<smbios mode="host"/>` instead of `-smbios file=...`:**
+     Remove the `-smbios file=...` QEMU arg and add `<smbios mode="host"/>` inside `<os>`. Libvirt forwards host SMBIOS Types 0, 1, 2, 3, and 11 while intentionally skipping the host UUID (`skip_uuid`), keeping SPICE and the guest UUID in sync automatically. On BarelyMetal's patched QEMU, Types 4 (CPU) and 17 (RAM) still use sanitized ASUS/Intel/AMD/Samsung defaults, though additional raw host-only tables (Types 7–9, 22 battery, 26–28, 41, OEM 128+) are not passed through.
 
 ---
 
