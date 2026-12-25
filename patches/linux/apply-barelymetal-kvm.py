@@ -13,6 +13,7 @@ kernel (6.1 LTS, 6.6 LTS, 6.12 LTS, 6.18 LTS, 7.0 - 7.4+):
   6. AMD SVM Ring-3 SVM instruction #GP -> #UD conversion when EFER.SVME=0
   7. Ring-3 VMCALL PrivUD fix & skip #UD intercept on hidden AMD guests
   8. AMD SVM native RDPRU exposure (with RdpruMaxInput) & zero disabled 0x8000000A
+  9. AMD SVM opt-in runtime cpuid_passthrough toggle (native CPUID post-boot)
 
 Usage:
   ./apply-barelymetal-kvm.py --check /path/to/linux
@@ -72,9 +73,9 @@ PATCH_META = {
         (
             "Compensate VM-exit timing overhead for unconditional exits (CPUID,\n"
             "RDMSR, XSETBV, INVD) on both Intel VMX and AMD SVM by measuring host\n"
-            "rdtsc() across exit handling and subtracting (elapsed + hw_overhead -\n"
-            "fake_native_cost) directly from the vCPU's hardware TSC_OFFSET while\n"
-            "keeping l1_tsc_offset/tsc_offset synchronized.\n"
+            "rdtsc_ordered() directly across vcpu_enter_exit and subtracting\n"
+            "(elapsed + hw_overhead - fake_native_cost) from the vCPU's hardware\n"
+            "TSC_OFFSET while keeping l1_tsc_offset/tsc_offset synchronized.\n"
             "\n"
             "Track cumulative subtracted cycles per vCPU in vcpu->arch.tsc_slew_debt\n"
             "and gradually slew TSC_OFFSET forward back toward real time during\n"
@@ -188,6 +189,33 @@ PATCH_META = {
             "3. Explicitly treat leaf 0x8000000A as absent in kvm_cpuid() when the\n"
             "   guest does not advertise X86_FEATURE_SVM, preventing stale SVM\n"
             "   revision/NASID entries from leaking to guests with SVM disabled."
+        ),
+    ),
+    9: (
+        "0009-KVM-SVM-Add-opt-in-runtime-cpuid_passthrough-module-.patch",
+        "KVM: SVM: Add opt-in runtime cpuid_passthrough module parameter",
+        (
+            "Add a runtime-writable kvm_amd module parameter 'cpuid_passthrough'\n"
+            "(default false, 0644) that clears INTERCEPT_CPUID in vmcb01 for hidden,\n"
+            "non-SEV, non-nested L1 guests in long mode when CPUID faulting is not\n"
+            "active.\n"
+            "\n"
+            "Unlike Intel VMX, AMD SVM allows clearing INTERCEPT_CPUID so CPUID\n"
+            "executes natively on physical silicon with zero VM-Exit overhead once a\n"
+            "1:1 pinned guest has finished booting.\n"
+            "\n"
+            "1. Cache cpuid_passthrough_eligible (!kvm_guest_has_hypervisor &&\n"
+            "   !is_sev_guest) in struct vcpu_svm inside\n"
+            "   svm_recalc_instruction_intercepts() where IRQs are enabled, avoiding\n"
+            "   CPUID table lookups inside the IRQ-disabled svm_vcpu_run() path.\n"
+            "2. Sync INTERCEPT_CPUID in svm_sync_cpuid_passthrough() (called from\n"
+            "   both svm_recalc_instruction_intercepts() and svm_vcpu_run()) using\n"
+            "   only IRQ-safe state (READ_ONCE(cpuid_passthrough), cached eligibility,\n"
+            "   !is_guest_mode, !cpuid_fault_enabled, is_long_mode), and reset\n"
+            "   cpuid_passthrough_active in init_vmcb().\n"
+            "3. Unconditionally enforce INTERCEPT_CPUID on vmcb02 in\n"
+            "   nested_vmcb02_recalc_intercepts() so L1 passthrough never leaks into\n"
+            "   nested L2 guests."
         ),
     ),
 }
@@ -475,7 +503,7 @@ def apply_patch_3(env: KernelEnv, files: Dict[str, str]) -> None:
             "\t\t\t\t\t    bool should_comp)\n"
             "{\n"
             f"\tif (should_comp && !is_guest_mode(vcpu){prot_and}) {{\n"
-            "\t\tvcpu->arch.tsc_exit_start = rdtsc();\n"
+            "\t\tvcpu->arch.tsc_exit_start = rdtsc_ordered();\n"
             "\t\tvcpu->arch.tsc_comp_pending = true;\n"
             "\t} else {\n"
             "\t\tvcpu->arch.tsc_comp_pending = false;\n"
@@ -491,7 +519,7 @@ def apply_patch_3(env: KernelEnv, files: Dict[str, str]) -> None:
             "\t\treturn false;\n"
             "\t}\n"
             "\n"
-            "\tnow = rdtsc();\n"
+            "\tnow = rdtsc_ordered();\n"
             "\n"
             "\tif (vcpu->arch.tsc_comp_pending) {\n"
             "\t\tu64 elapsed = (now > vcpu->arch.tsc_exit_start) ?\n"
@@ -500,7 +528,6 @@ def apply_patch_3(env: KernelEnv, files: Dict[str, str]) -> None:
             "\t\tu64 total_cost = elapsed + hw_overhead;\n"
             "\n"
             "\t\tvcpu->arch.tsc_comp_pending = false;\n"
-            "\t\tvcpu->arch.tsc_last_comp_tsc = now;\n"
             "\n"
             "\t\tif (total_cost > fake_cost) {\n"
             "\t\t\tu64 sub = min_t(u64, total_cost - fake_cost, 500000ULL);\n"
@@ -521,6 +548,7 @@ def apply_patch_3(env: KernelEnv, files: Dict[str, str]) -> None:
             "\t\t\t\tvcpu->arch.l1_tsc_offset -= sub;\n"
             "\t\t\t\tvcpu->arch.tsc_offset -= sub;\n"
             "\t\t\t\tvcpu->arch.tsc_slew_debt += sub;\n"
+            "\t\t\t\tvcpu->arch.tsc_last_comp_tsc = now;\n"
             "\t\t\t\treturn true;\n"
             "\t\t\t}\n"
             "\t\t}\n"
@@ -634,7 +662,7 @@ def apply_patch_3(env: KernelEnv, files: Dict[str, str]) -> None:
             lambda m: (
                 "static inline bool vmx_exit_needs_tsc_comp(struct kvm_vcpu *vcpu)\n"
                 "{\n"
-                "\tif (!tsc_compensate)\n"
+                "\tif (!READ_ONCE(tsc_compensate))\n"
                 "\t\treturn false;\n"
                 "\n"
                 f"\tswitch ({exit_reason_expr}.basic) {{\n"
@@ -657,8 +685,8 @@ def apply_patch_3(env: KernelEnv, files: Dict[str, str]) -> None:
             r"(\tkvm_wait_lapic_expire\(vcpu\);\n\n\t/\* The actual VMENTER/EXIT is in the \.noinstr\.text section\. \*/\n\tvmx_vcpu_enter_exit\(vcpu, [^\n]+\);)",
             lambda m: (
                 "\tkvm_wait_lapic_expire(vcpu);\n\n"
-                "\tif ((tsc_compensate || vcpu->arch.tsc_slew_debt) &&\n"
-                "\t    kvm_tsc_comp_apply(vcpu, tsc_exit_hw_overhead))\n"
+                "\tif ((READ_ONCE(tsc_compensate) || vcpu->arch.tsc_slew_debt) &&\n"
+                "\t    kvm_tsc_comp_apply(vcpu, READ_ONCE(tsc_exit_hw_overhead)))\n"
                 "\t\tvmcs_write64(TSC_OFFSET, vcpu->arch.tsc_offset);\n\n"
                 + m.group(1).split("\tkvm_wait_lapic_expire(vcpu);\n\n", 1)[1]
                 + "\n\n"
@@ -694,7 +722,7 @@ def apply_patch_3(env: KernelEnv, files: Dict[str, str]) -> None:
             lambda m: (
                 "static inline bool svm_exit_needs_tsc_comp(struct vcpu_svm *svm)\n"
                 "{\n"
-                "\tif (!tsc_compensate)\n"
+                "\tif (!READ_ONCE(tsc_compensate))\n"
                 "\t\treturn false;\n"
                 "\n"
                 "\tswitch (svm->vmcb->control.exit_code) {\n"
@@ -720,21 +748,19 @@ def apply_patch_3(env: KernelEnv, files: Dict[str, str]) -> None:
         )
         svm = regex_replace_once(
             svm,
-            r"(\tkvm_wait_lapic_expire\(vcpu\);\n)(.*?\n\tsvm_vcpu_enter_exit\(vcpu, [^\n]+\);\n(?:\n\tif \(!cpu_feature_enabled\(X86_FEATURE_V_SPEC_CTRL\)\)\n\t\tx86_spec_ctrl_restore_host\([^\n]+\);\n)?)",
+            r"(\tsvm_vcpu_enter_exit\(vcpu, [^\n]+\);\n)",
             lambda m: (
-                m.group(1)
-                + "\n\tif ((tsc_compensate || vcpu->arch.tsc_slew_debt) &&\n"
-                "\t    kvm_tsc_comp_apply(vcpu, tsc_exit_hw_overhead)) {\n"
+                "\tif ((READ_ONCE(tsc_compensate) || vcpu->arch.tsc_slew_debt) &&\n"
+                "\t    kvm_tsc_comp_apply(vcpu, READ_ONCE(tsc_exit_hw_overhead))) {\n"
                 "\t\tsvm->vmcb01.ptr->control.tsc_offset = vcpu->arch.l1_tsc_offset;\n"
                 "\t\tsvm->vmcb->control.tsc_offset = vcpu->arch.tsc_offset;\n"
                 "\t\tvmcb_mark_dirty(svm->vmcb, VMCB_INTERCEPTS);\n"
-                "\t}\n"
-                + m.group(2)
+                "\t}\n\n"
+                + m.group(1)
                 + "\n\tkvm_tsc_comp_record_exit(vcpu,\n"
                 f"\t\t{record_cond});\n"
             ),
             "svm.c svm_vcpu_run TSC hooks",
-            flags=re.S,
         )
         files[svm_rel] = svm
 
@@ -1454,6 +1480,185 @@ def apply_patch_8(env: KernelEnv, files: Dict[str, str]) -> None:
         files[svm_rel] = svm
 
 
+def apply_patch_9(env: KernelEnv, files: Dict[str, str]) -> None:
+    ensure_kvm_guest_has_hypervisor(files)
+
+    sev_expr = (
+        "is_sev_guest(vcpu)" if env.has_is_sev_guest else "sev_guest(vcpu->kvm)"
+    )
+
+    # 1. arch/x86/kvm/svm/svm.h
+    svmh_rel = "arch/x86/kvm/svm/svm.h"
+    svmh = files[svmh_rel]
+    if "cpuid_passthrough_eligible" not in svmh:
+        if "\n\t/* Guest GIF value, used when vGIF is not enabled */\n" in svmh:
+            svmh = replace_once(
+                svmh,
+                "\n\t/* Guest GIF value, used when vGIF is not enabled */\n",
+                "\tbool cpuid_passthrough_eligible;\n"
+                "\tbool cpuid_passthrough_active;\n"
+                "\n\t/* Guest GIF value, used when vGIF is not enabled */\n",
+                "svm.h struct vcpu_svm cpuid_passthrough fields",
+            )
+        else:
+            svmh = replace_once(
+                svmh,
+                "\tbool guest_state_loaded;\n",
+                "\tbool guest_state_loaded;\n"
+                "\tbool cpuid_passthrough_eligible;\n"
+                "\tbool cpuid_passthrough_active;\n",
+                "svm.h struct vcpu_svm cpuid_passthrough fields fallback",
+            )
+        files[svmh_rel] = svmh
+
+    # 2. arch/x86/kvm/svm/svm.c
+    svm_rel = "arch/x86/kvm/svm/svm.c"
+    svm = files[svm_rel]
+    if "cpuid_passthrough" not in svm:
+        param_block = (
+            "\n\nstatic bool __read_mostly cpuid_passthrough;\n"
+            "module_param(cpuid_passthrough, bool, 0644);"
+        )
+        if "module_param(rdpru, bool, 0444);" in svm:
+            svm = replace_once(
+                svm,
+                "module_param(rdpru, bool, 0444);",
+                "module_param(rdpru, bool, 0444);" + param_block,
+                "svm.c cpuid_passthrough param after rdpru",
+            )
+        elif "module_param(pml, bool, 0444);" in svm:
+            svm = replace_once(
+                svm,
+                "module_param(pml, bool, 0444);",
+                "module_param(pml, bool, 0444);" + param_block,
+                "svm.c cpuid_passthrough param after pml",
+            )
+        else:
+            svm = regex_replace_once(
+                svm,
+                r"(module_param\((?:vnmi|vgif), (?:bool|int), [^)]+\);)",
+                lambda m: m.group(1) + param_block,
+                "svm.c cpuid_passthrough param fallback",
+            )
+
+        helpers = (
+            "static inline bool svm_want_cpuid_passthrough(struct kvm_vcpu *vcpu)\n"
+            "{\n"
+            "\tstruct vcpu_svm *svm = to_svm(vcpu);\n"
+            "\n"
+            "\treturn READ_ONCE(cpuid_passthrough) &&\n"
+            "\t       svm->cpuid_passthrough_eligible &&\n"
+            "\t       !is_guest_mode(vcpu) &&\n"
+            "\t       !cpuid_fault_enabled(vcpu) &&\n"
+            "\t       is_long_mode(vcpu);\n"
+            "}\n"
+            "\n"
+            "static inline void svm_sync_cpuid_passthrough(struct kvm_vcpu *vcpu)\n"
+            "{\n"
+            "\tstruct vcpu_svm *svm = to_svm(vcpu);\n"
+            "\tbool want = svm_want_cpuid_passthrough(vcpu);\n"
+            "\n"
+            "\tif (unlikely(want != svm->cpuid_passthrough_active)) {\n"
+            "\t\tsvm->cpuid_passthrough_active = want;\n"
+            "\t\tif (want)\n"
+            "\t\t\tsvm_clr_intercept(svm, INTERCEPT_CPUID);\n"
+            "\t\telse\n"
+            "\t\t\tsvm_set_intercept(svm, INTERCEPT_CPUID);\n"
+            "\t}\n"
+            "}\n\n"
+        )
+        anchor_comment = (
+            "/* Evaluate instruction intercepts that depend on guest CPUID features. */\n"
+            "static void svm_recalc_instruction_intercepts("
+        )
+        if anchor_comment in svm:
+            svm = replace_once(
+                svm,
+                anchor_comment,
+                helpers + anchor_comment,
+                "svm.c insert cpuid_passthrough helpers",
+            )
+        else:
+            svm = replace_once(
+                svm,
+                "static void svm_recalc_instruction_intercepts(",
+                helpers + "static void svm_recalc_instruction_intercepts(",
+                "svm.c insert cpuid_passthrough helpers fallback",
+            )
+
+        recalc_block = (
+            f"\tsvm->cpuid_passthrough_eligible = !kvm_guest_has_hypervisor(vcpu) &&\n"
+            f"\t\t\t\t\t  !{sev_expr};\n"
+            "\tsvm_sync_cpuid_passthrough(vcpu);\n"
+        )
+        if "\tsvm_recalc_ud_intercept(vcpu);\n\n\tif (kvm_need_rdpmc_intercept(vcpu))" in svm:
+            svm = replace_once(
+                svm,
+                "\tsvm_recalc_ud_intercept(vcpu);\n\n\tif (kvm_need_rdpmc_intercept(vcpu))",
+                "\tsvm_recalc_ud_intercept(vcpu);\n\n"
+                + recalc_block
+                + "\n\tif (kvm_need_rdpmc_intercept(vcpu))",
+                "svm.c svm_recalc_instruction_intercepts cpuid_passthrough after ud",
+            )
+        elif "\tif (kvm_need_rdpmc_intercept(vcpu))" in svm:
+            svm = replace_once(
+                svm,
+                "\tif (kvm_need_rdpmc_intercept(vcpu))",
+                recalc_block + "\n\tif (kvm_need_rdpmc_intercept(vcpu))",
+                "svm.c svm_recalc_instruction_intercepts cpuid_passthrough before rdpmc",
+            )
+        else:
+            svm = regex_replace_once(
+                svm,
+                r"(static void svm_recalc_instruction_intercepts\(struct kvm_vcpu \*vcpu\)\n\{.*?\n)(\})",
+                lambda m: m.group(1) + "\n" + recalc_block + m.group(2),
+                "svm.c svm_recalc_instruction_intercepts append cpuid_passthrough",
+                flags=re.S,
+            )
+
+        svm = replace_once(
+            svm,
+            "\n\tsvm_set_intercept(svm, INTERCEPT_CPUID);\n",
+            "\n\tsvm_set_intercept(svm, INTERCEPT_CPUID);\n"
+            "\tsvm->cpuid_passthrough_active = false;\n",
+            "svm.c init_vmcb reset cpuid_passthrough_active",
+        )
+
+        if "\tsvm_hv_update_vp_id(svm->vmcb, vcpu);\n" in svm:
+            svm = replace_once(
+                svm,
+                "\tsvm_hv_update_vp_id(svm->vmcb, vcpu);\n",
+                "\tsvm_hv_update_vp_id(svm->vmcb, vcpu);\n\n"
+                "\tsvm_sync_cpuid_passthrough(vcpu);\n",
+                "svm.c svm_vcpu_run sync cpuid_passthrough after hv_vp_id",
+            )
+        else:
+            svm = replace_once(
+                svm,
+                "\tclgi();\n",
+                "\tsvm_sync_cpuid_passthrough(vcpu);\n\n"
+                "\tclgi();\n",
+                "svm.c svm_vcpu_run sync cpuid_passthrough before clgi",
+            )
+        files[svm_rel] = svm
+
+    # 3. arch/x86/kvm/svm/nested.c
+    nested_rel = "arch/x86/kvm/svm/nested.c"
+    nested = files[nested_rel]
+    if "Never allow L1 CPUID passthrough" not in nested:
+        nested = regex_replace_once(
+            nested,
+            r"(\tfor \(i = 0; i < MAX_INTERCEPT; i\+\+\)\n\t\tvmcb02->control\.intercepts\[i\] \|= [^\n]+;\n)",
+            lambda m: (
+                m.group(1)
+                + "\n\t/* Never allow L1 CPUID passthrough to leak into nested L2 guests. */\n"
+                "\tvmcb_set_intercept(&vmcb02->control, INTERCEPT_CPUID);\n"
+            ),
+            "nested.c nested_vmcb02_recalc_intercepts force INTERCEPT_CPUID",
+        )
+        files[nested_rel] = nested
+
+
 PATCH_FUNCS = {
     1: apply_patch_1,
     2: apply_patch_2,
@@ -1463,6 +1668,7 @@ PATCH_FUNCS = {
     6: apply_patch_6,
     7: apply_patch_7,
     8: apply_patch_8,
+    9: apply_patch_9,
 }
 
 
@@ -1496,7 +1702,9 @@ def load_target_files(root: Path, env: KernelEnv) -> Dict[str, str]:
         "arch/x86/kvm/x86.h",
         "arch/x86/kvm/x86.c",
         "arch/x86/kvm/vmx/vmx.c",
+        "arch/x86/kvm/svm/svm.h",
         "arch/x86/kvm/svm/svm.c",
+        "arch/x86/kvm/svm/nested.c",
     ]
     if env.has_msrs_c:
         rels.append("arch/x86/kvm/msrs.c")
@@ -1513,7 +1721,7 @@ def parse_patch_list(raw: str) -> List[int]:
     nums = [int(x.strip()) for x in raw.split(",") if x.strip()]
     for n in nums:
         if n not in PATCH_FUNCS:
-            raise ValueError(f"Invalid patch number: {n} (expected 1..8)")
+            raise ValueError(f"Invalid patch number: {n} (expected 1..9)")
     return nums
 
 
@@ -1545,12 +1753,12 @@ def main() -> int:
         "--emit-series",
         type=Path,
         metavar="DIR",
-        help="Generate numbered 0001..0008 .patch files and a series file",
+        help="Generate numbered 0001..0009 .patch files and a series file",
     )
     parser.add_argument(
         "--patches",
-        default="1,2,3,4,5,6,7,8",
-        help="Comma-separated subset of patches to process (default: 1,2,3,4,5,6,7,8)",
+        default="1,2,3,4,5,6,7,8,9",
+        help="Comma-separated subset of patches to process (default: 1,2,3,4,5,6,7,8,9)",
     )
     args = parser.parse_args()
 
