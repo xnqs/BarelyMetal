@@ -9,7 +9,7 @@
 
 ## P0 — Fix `SVM exceptions` (`VM::SVM_EXCEPTIONS`) on AMD SVM
 
-- [ ] **Patch 6: Intercept `#GP` in `svm.c` when guest `EFER.SVME == 0` and convert Ring-3 SVM instruction faults from `#GP` to `#UD`**
+- [x] **Patch 6: Intercept `#GP` in `svm.c` when guest `EFER.SVME == 0` and convert Ring-3 SVM instruction faults from `#GP` to `#UD`** *(Implemented in `BarelyMetalLinux` `887dedbb7b82`, synced to `apply-barelymetal-kvm.py`, and confirmed cleared on Pass 1 live boot)*
   - **Files:** `arch/x86/kvm/svm/svm.c` (and `arch/x86/kvm/svm/svm.h` if helper needed)
   - **Root Cause:** AMD SVM hardware requires `vmcb->save.efer |= EFER_SVME` for `VMRUN` to execute, even when the guest's architectural `vcpu->arch.efer` has `EFER_SVME == 0` (normal Windows without VBS/Hyper-V). Because hardware sees `SVME=1`, executing AMD SVM instructions (`VMRUN`, `VMLOAD`, `VMSAVE`, `STGI`, `CLGI`, `SKINIT`, `INVLPGA`) at **CPL > 0** causes the CPU to check `CPL != 0` *before* SVM instruction intercepts and directly deliver **`#GP(0)`** to the guest — whereas bare-metal AMD with `EFER.SVME == 0` MUST deliver **`#UD`**!
   - **Action:**
@@ -33,7 +33,7 @@
 
 ## P0 — Fix `KVM interception` (`VM::KVM_INTERCEPTION`) on AMD SVM
 
-- [ ] **Patch 7: Ensure `VMCALL` (`0F 01 C1`) and `VMMCALL` (`0F 01 D9`) at CPL > 0 always raise `#UD` (never `#GP`, never `#PF`, never patch opcodes)**
+- [x] **Patch 7: Ensure `VMCALL` (`0F 01 C1`) and `VMMCALL` (`0F 01 D9`) at CPL > 0 always raise `#UD` (never `#GP`, never `#PF`, never patch opcodes)** *(Implemented in `BarelyMetalLinux` `0268dbc35149`, synced to `apply-barelymetal-kvm.py`, and confirmed cleared on Pass 1 live boot)*
   - **Files:** `arch/x86/kvm/emulate.c`, `arch/x86/kvm/svm/svm.c`, `arch/x86/kvm/x86.c`
   - **Root Cause:**
     - BarelyMetal Patch 5 already patches `kvm_emulate_hypercall()` and `emulator_fix_hypercall()`, **but on AMD SVM**:
@@ -49,7 +49,7 @@
 
 ## P1 — Fix `instruction capabilities` (AMD Zen 3+ `RDPRU` & Feature Parity)
 
-- [ ] **Patch 8: Expose and allow native `RDPRU` execution on AMD hosts**
+- [x] **Patch 8: Expose and allow native `RDPRU` execution on AMD hosts** *(Implemented in `BarelyMetalLinux` `6a52ce373c79`, synced to `apply-barelymetal-kvm.py`, and confirmed cleared on Pass 1 live boot)*
   - **Files:** `arch/x86/kvm/svm/svm.c`, `arch/x86/kvm/cpuid.c`
   - **Root Cause:** Physical AMD Zen 2/3/4/5 CPUs (including Ryzen 5 6600H) advertise `X86_FEATURE_RDPRU` (`CPUID 0x80000008:EBX[4]`) and execute `RDPRU` natively in Ring 3 (`ECX=0` → `MPERF`, `ECX=1` → `APERF`). Stock KVM sets `INTERCEPT_RDPRU` in `init_vmcb()` and hides/traps `RDPRU`, causing `#UD` or missing CPUID capability vs. CPU family/model.
   - **Action:**
@@ -83,21 +83,20 @@
 
 ## P2 — Sync Back to BarelyMetal Portable Patcher
 
-- [ ] **Update [`patches/linux/apply-barelymetal-kvm.py`](file:///home/robert/gitrepos/xnqs/BarelyMetal/patches/linux/apply-barelymetal-kvm.py)**
-  - Add Patches 6 (`SVM_EXCEPTIONS` `#GP`→`#UD`), 7 (`KVM_INTERCEPTION` `PrivUD` + `ud_interception`), and 8 (`RDPRU` exposure) with version-adaptive anchors for Linux `v6.6`–`v7.4+`.
-  - Regenerate `patches/linux/v7.4/` (and LTS series) and verify `scripts/checkpatch.pl` reports 0 errors / 0 warnings.
+- [x] **Update [`patches/linux/apply-barelymetal-kvm.py`](file:///home/robert/gitrepos/xnqs/BarelyMetal/patches/linux/apply-barelymetal-kvm.py)** *(Synced Patches 6–8 in `c1af412`, Patch 3 fix + Patch 9 in `500facf`, verified byte-for-byte identical against Linux 7.4)*
+  - Add Patches 6 (`SVM_EXCEPTIONS` `#GP`→`#UD`), 7 (`KVM_INTERCEPTION` `PrivUD` + `ud_interception`), 8 (`RDPRU` exposure), and 9 (`cpuid_passthrough`) with version-adaptive anchors for Linux `v6.6`–`v7.4+`.
 
 ---
 
 ## Build & Verification Checklist (Kernel)
 
-- [ ] Compile test with strict warnings:
+- [x] Compile test with strict warnings:
   ```bash
   make -j$(nproc) W=1 arch/x86/kvm/kvm.o arch/x86/kvm/kvm-intel.o arch/x86/kvm/kvm-amd.o
   ```
-- [ ] Run `scripts/checkpatch.pl` on all new commits (0 errors, 0 warnings).
-- [ ] Verify `/sys/module/kvm/parameters/ignore_msrs` = `N` and `/sys/module/kvm_amd/parameters/tsc_compensate` = `Y`.
-- [ ] Inside Windows 11 guest (cold boot):
+- [x] Run `scripts/checkpatch.pl` on all new commits (0 errors, 0 warnings).
+- [x] Verify `/sys/module/kvm/parameters/ignore_msrs` = `N` and `/sys/module/kvm_amd/parameters/tsc_compensate` = `Y`.
+- [ ] Inside Windows 11 guest (cold boot): *(Pass 1 cleared `SVM exceptions`, `KVM interception`, and `instruction capabilities`; `timing anomalies` & `CPUID signatures` moved to `plans/kernel_pass2_todo.md`)*
   - Confirm Ring-3 `VMRUN`/`VMLOAD`/`VMSAVE`/`CLGI`/`INVLPGA` raise **`0xC000001D` (`STATUS_ILLEGAL_INSTRUCTION` / `#UD`)**, NOT `0xC0000096` (`STATUS_PRIVILEGED_INSTRUCTION` / `#GP`).
   - Confirm Ring-3 `VMCALL` and `VMMCALL` both raise **`0xC000001D` (`#UD`)** without modifying code pages.
   - Confirm `RDPRU` (`ECX=0/1`) executes cleanly without `#UD`.
