@@ -1,1 +1,4 @@
 *.aml
+lastknown.xml
+*dmi_dump*
+*.dmi

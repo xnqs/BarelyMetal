@@ -1,0 +1,180 @@
+#!/usr/bin/env bash
+# BarelyMetal libvirt QEMU hook for AMD SVM runtime `cpuid_passthrough`
+#
+# Prevents spoofed (-hypervisor) guests from hanging during OVMF / early
+# Windows boot when `kvm_amd.cpuid_passthrough=1` is used, by:
+#   1. Forcing `cpuid_passthrough=0` on VM prepare/stop/release.
+#   2. Optionally enabling `cpuid_passthrough=1` after the guest has had time
+#      to boot to the OS desktop (detached background timer bound to the
+#      specific QEMU PID so reboots/shutdowns safely cancel stale timers).
+#
+# Installation:
+#   sudo install -Dm 0755 hooks/qemu /etc/libvirt/hooks/qemu
+#   sudo systemctl restart libvirtd   # or virtqemud
+#
+# Logs:
+#   journalctl -t barelymetal-hook -f
+#
+# Note:
+#   Safe on Intel hosts and unpatched kernels (exits 0 immediately if
+#   /sys/module/kvm_amd/parameters/cpuid_passthrough does not exist).
+#   In-guest warm reboots ("Start -> Restart") do NOT invoke libvirt hooks;
+#   use Shut Down instead, or run `cpuid-passthrough-ctl.sh off` before
+#   restarting inside Windows.
+
+set -euo pipefail
+
+# --- Configuration -----------------------------------------------------------
+# Explicit VM names to manage. Leave empty to rely solely on XML auto-detect.
+TARGET_VMS=("win11-spoofed")
+
+# Also auto-match any VM whose domain XML hides the hypervisor CPUID bit
+# (<feature policy="disable" name="hypervisor"/>). Set to 0 to match only
+# TARGET_VMS above.
+AUTO_DETECT_HIDDEN_HYPERVISOR=1
+
+# Set to 1 to automatically enable cpuid_passthrough after BOOT_DELAY_SECONDS
+# on VM start. Set to 0 to only enforce resetting to 0 on prepare/stop/release
+# (manual enable via `cpuid-passthrough-ctl.sh on`).
+AUTO_ENABLE=1
+
+# Seconds to wait after VM start before flipping cpuid_passthrough=1.
+# Increase if your guest takes longer to reach the Windows desktop.
+BOOT_DELAY_SECONDS=45
+# -----------------------------------------------------------------------------
+
+SYSFS_PARAM="/sys/module/kvm_amd/parameters/cpuid_passthrough"
+TAG="barelymetal-hook"
+
+VM_NAME="${1:-}"
+OPERATION="${2:-}"
+SUB_OP="${3:-}"
+
+log() {
+    logger -t "$TAG" -- "$*" 2>/dev/null || true
+}
+
+# Exit cleanly if not running on AMD KVM with the BarelyMetal cpuid_passthrough patch.
+if [[ ! -w "$SYSFS_PARAM" ]]; then
+    exit 0
+fi
+
+# Read domain XML from stdin (libvirt passes it on every hook invocation).
+# Must consume stdin before any detached background work and never leave FDs open.
+DOMAIN_XML=""
+if [[ ! -t 0 ]]; then
+    DOMAIN_XML="$(cat || true)"
+fi
+
+is_target_vm() {
+    local name="$1"
+    local t
+    for t in "${TARGET_VMS[@]}"; do
+        if [[ "$t" == "$name" ]]; then
+            return 0
+        fi
+    done
+
+    if [[ "$AUTO_DETECT_HIDDEN_HYPERVISOR" -eq 1 ]] && [[ -n "$DOMAIN_XML" ]]; then
+        if printf '%s' "$DOMAIN_XML" | grep -qE "policy=['\"]disable['\"][^>]*name=['\"]hypervisor['\"]|name=['\"]hypervisor['\"][^>]*policy=['\"]disable['\"]"; then
+            return 0
+        fi
+    fi
+
+    return 1
+}
+
+if [[ -z "$VM_NAME" ]] || ! is_target_vm "$VM_NAME"; then
+    exit 0
+fi
+
+SAFE_NAME="${VM_NAME//[^a-zA-Z0-9._-]/_}"
+TIMER_PID_FILE="/run/barelymetal-cpuid-passthrough-${SAFE_NAME}.pid"
+QEMU_PID_FILE="/run/libvirt/qemu/${VM_NAME}.pid"
+
+cancel_pending_timer() {
+    if [[ -f "$TIMER_PID_FILE" ]]; then
+        local old_pid
+        old_pid="$(cat "$TIMER_PID_FILE" 2>/dev/null || true)"
+        rm -f "$TIMER_PID_FILE"
+        if [[ -n "$old_pid" ]] && kill -0 "$old_pid" 2>/dev/null; then
+            kill "$old_pid" 2>/dev/null || true
+            log "[$VM_NAME] Cancelled pending cpuid_passthrough timer (pid=$old_pid)"
+        fi
+    fi
+}
+
+set_passthrough() {
+    local val="$1"
+    local cur
+    cur="$(cat "$SYSFS_PARAM" 2>/dev/null || true)"
+    if [[ "$val" == "0" && "$cur" != "N" && "$cur" != "0" ]] || \
+       [[ "$val" == "1" && "$cur" != "Y" && "$cur" != "1" ]]; then
+        printf '%s\n' "$val" > "$SYSFS_PARAM"
+        log "[$VM_NAME] Set cpuid_passthrough=$val (op=$OPERATION/$SUB_OP)"
+    fi
+}
+
+case "${OPERATION}:${SUB_OP}" in
+    prepare:begin)
+        cancel_pending_timer
+        set_passthrough 0
+        ;;
+
+    started:begin)
+        cancel_pending_timer
+        if [[ "$AUTO_ENABLE" -eq 1 ]]; then
+            # Capture the exact QEMU PID so a restart/shutdown cancels activation.
+            QEMU_PID=""
+            if [[ -f "$QEMU_PID_FILE" ]]; then
+                QEMU_PID="$(cat "$QEMU_PID_FILE" 2>/dev/null || true)"
+            fi
+
+            log "[$VM_NAME] Scheduling cpuid_passthrough=1 in ${BOOT_DELAY_SECONDS}s (qemu_pid=${QEMU_PID:-unknown})"
+
+            # IMPORTANT: Close stdin/stdout/stderr so libvirt does not hang waiting for pipe EOF.
+            (
+                SLEEP_PID=""
+                trap '[[ -n "$SLEEP_PID" ]] && kill "$SLEEP_PID" 2>/dev/null || true; exit 0' TERM INT
+
+                sleep "$BOOT_DELAY_SECONDS" &
+                SLEEP_PID="$!"
+                wait "$SLEEP_PID" 2>/dev/null || exit 0
+
+                # Verify we are still the active timer for this VM ($BASHPID = subshell PID).
+                if [[ ! -f "$TIMER_PID_FILE" ]] || [[ "$(cat "$TIMER_PID_FILE" 2>/dev/null || true)" != "$BASHPID" ]]; then
+                    exit 0
+                fi
+
+                # Verify the exact same QEMU process is still running.
+                if [[ -n "$QEMU_PID" ]]; then
+                    if [[ ! -f "$QEMU_PID_FILE" ]] || \
+                       [[ "$(cat "$QEMU_PID_FILE" 2>/dev/null || true)" != "$QEMU_PID" ]] || \
+                       ! kill -0 "$QEMU_PID" 2>/dev/null; then
+                        rm -f "$TIMER_PID_FILE"
+                        logger -t "$TAG" -- "[$VM_NAME] QEMU pid $QEMU_PID no longer active; skipping cpuid_passthrough=1" 2>/dev/null || true
+                        exit 0
+                    fi
+                fi
+
+                if [[ -w "$SYSFS_PARAM" ]]; then
+                    printf '1\n' > "$SYSFS_PARAM"
+                    logger -t "$TAG" -- "[$VM_NAME] Enabled cpuid_passthrough=1 after ${BOOT_DELAY_SECONDS}s boot delay" 2>/dev/null || true
+                fi
+                rm -f "$TIMER_PID_FILE"
+            ) </dev/null >/dev/null 2>&1 &
+
+            echo "$!" > "$TIMER_PID_FILE"
+        fi
+        ;;
+
+    stopped:end|release:end)
+        cancel_pending_timer
+        set_passthrough 0
+        ;;
+
+    *)
+        ;;
+esac
+
+exit 0

@@ -1,0 +1,273 @@
+<!--
+  BarelyMetal Reference Libvirt Domain XML — Windows 11 (0/84 VMAware Verified)
+
+  Sanitized template modeled on an AMD Ryzen 6C/12T host with VFIO GPU passthrough,
+  custom BarelyMetal QEMU + OVMF (Secure Boot, SMM, TPM 2.0), and BarelyMetal Linux KVM.
+
+  BEFORE USING THIS TEMPLATE:
+    1. Replace <uuid> with a fresh UUID (`uuidgen`).
+    2. Replace the last 3 octets of <mac address="04:42:1a:xx:xx:xx"/> with random hex.
+    3. Update /path/to/edk2, /path/to/qemu, disk image, and GPU PCI BDFs (`lspci -nn`).
+    4. Adjust <memory>, <vcpu>, and <topology> to match your host CPU/RAM.
+    5. On AMD hosts using runtime `cpuid_passthrough=1`, install `hooks/qemu` to
+       `/etc/libvirt/hooks/qemu` (see TROUBLESHOOTING.md §4).
+    6. NEVER commit your physical `/var/lib/libvirt/qemu/dmi_dump` or live `*_VARS.fd`.
+-->
+<domain xmlns:qemu="http://libvirt.org/schemas/domain/qemu/1.0" type="kvm">
+  <name>win11-barelymetal</name>
+
+  <!-- Generate a unique UUID via `uuidgen` (never reuse a public example UUID). -->
+  <uuid>00000000-0000-0000-0000-000000000000</uuid>
+
+  <metadata>
+    <libosinfo:libosinfo xmlns:libosinfo="http://libosinfo.org/schemas/libvirt/domain/1.0">
+      <libosinfo:os id="http://microsoft.com/win/11"/>
+    </libosinfo:libosinfo>
+  </metadata>
+
+  <!-- Adjust RAM as needed (4 GiB shown; 8-16 GiB recommended for gaming/workloads). -->
+  <memory unit="KiB">4194304</memory>
+  <currentMemory unit="KiB">4194304</currentMemory>
+
+  <!--
+    Memory backing:
+    - Uncomment <hugepages/> when 1 GiB static HugePages are allocated on the host
+      (`default_hugepagesz=1G hugepagesz=1G hugepages=<N>`) to collapse 4-level
+      EPT/NPT 2D page walks down to 1 level and cut memory/timing jitter.
+  -->
+  <memoryBacking>
+    <!-- <hugepages/> -->
+    <source type="memfd"/>
+    <access mode="shared"/>
+  </memoryBacking>
+
+  <vcpu placement="static">12</vcpu>
+
+  <!--
+    Recommended for lowest timing jitter & AMD `cpuid_passthrough=1` APIC ID parity:
+    Pin each vCPU 1:1 to physical cores/SMT sibling pairs (`lscpu -e`).
+    <cputune>
+      <vcpupin vcpu="0" cpuset="0"/>
+      <vcpupin vcpu="1" cpuset="6"/>
+      <vcpupin vcpu="2" cpuset="1"/>
+      <vcpupin vcpu="3" cpuset="7"/>
+      <vcpupin vcpu="4" cpuset="2"/>
+      <vcpupin vcpu="5" cpuset="8"/>
+      <vcpupin vcpu="6" cpuset="3"/>
+      <vcpupin vcpu="7" cpuset="9"/>
+      <vcpupin vcpu="8" cpuset="4"/>
+      <vcpupin vcpu="9" cpuset="10"/>
+      <vcpupin vcpu="10" cpuset="5"/>
+      <vcpupin vcpu="11" cpuset="11"/>
+    </cputune>
+  -->
+
+  <os>
+    <!-- Q35 machine type required for PCIe topology, SMM, and Secure Boot. -->
+    <type arch="x86_64" machine="pc-q35-11.1">hvm</type>
+
+    <!--
+      BarelyMetal patched OVMF firmware:
+      - Matching "ASUS" fw_cfg signatures + ExitBootServices 0xFFFE port lock
+      - AMI/ASUS vendor/ACPI strings, custom BGRT logo, Secure Boot, SMM, TPM 2.0
+      - Hardened TCG 2.0 PCR 0 SPI flash MMIO bounds, PFP rev 105, StartupLocality=0
+    -->
+    <loader readonly="yes" secure="yes" type="pflash" format="raw">/path/to/edk2/Build/OvmfX64/RELEASE_GCC/FV/OVMF_CODE.fd</loader>
+    <nvram template="/path/to/edk2/Build/OvmfX64/RELEASE_GCC/FV/OVMF_VARS_SECBOOT.fd" templateFormat="raw" format="raw">/var/lib/libvirt/qemu/nvram/win11-barelymetal_VARS.fd</nvram>
+    <boot dev="hd"/>
+  </os>
+
+  <features>
+    <acpi/>
+    <apic/>
+    <!--
+      Hide KVM CPUID signature (0x40000000 "KVMKVMKVM\0\0\0") and omit all <hyperv>
+      enlightenments for a pure bare-metal CPUID profile.
+    -->
+    <kvm>
+      <hidden state="on"/>
+    </kvm>
+    <!-- Expose real hardware PMU counters instead of zeroed/faulting performance MSRs. -->
+    <pmu state="on"/>
+    <!-- Disable QEMU's legacy VMware I/O backdoor port (0x5658). -->
+    <vmport state="off"/>
+    <!-- Required for UEFI Secure Boot and realistic physical firmware state. -->
+    <smm state="on"/>
+    <ioapic driver="kvm"/>
+  </features>
+
+  <!--
+    CPU spoofing & bare-metal parity:
+    - `host-passthrough` + `migratable="off"` exposes native host stepping, brand,
+      caches, and extensions (including AMD RDPRU with BarelyMetal kernel + QEMU).
+    - `hypervisor` disabled clears CPUID.01H:ECX[31] and activates BarelyMetal KVM
+      kernel patches (0x40000000 fallback, paravirt MSR #GP blocking, hypercall #UD,
+      SVM #GP->#UD, native #UD, runtime cpuid_passthrough).
+    - `svm` disabled (use `vmx` on Intel hosts unless intentionally using nested VBS)
+      prevents Windows 11 from silently booting L1 Hyper-V/VBS and zeroes 0x8000000A.
+    - `invtsc` exposes an invariant TSC; `topoext` enables AMD SMT topology leaves
+      (remove `topoext` on Intel hosts).
+  -->
+  <cpu mode="host-passthrough" check="none" migratable="off">
+    <topology sockets="1" dies="1" clusters="1" cores="6" threads="2"/>
+    <cache mode="passthrough"/>
+    <feature policy="require" name="topoext"/>
+    <feature policy="require" name="invtsc"/>
+    <feature policy="disable" name="hypervisor"/>
+    <feature policy="disable" name="svm"/>
+  </cpu>
+
+  <!--
+    Timer spoofing:
+    - `kvmclock` disabled: prevents paravirt KVM clock MSRs/leaves.
+    - `hpet` ENABLED: BarelyMetal QEMU patches HPET to 14.31818 MHz, vendor-matched
+      Block ID/min_tick, and static _STA=0x0F (alongside TIMR/PNP0100 PIT in DSDT).
+      Disabling HPET removes ACPI\PNP0103 and triggers VMAware's VM::CLOCK check.
+    - `tsc mode="native"`: avoids emulated/trapped RDTSC exits.
+  -->
+  <clock offset="localtime">
+    <timer name="kvmclock" present="no"/>
+    <timer name="hpet" present="yes"/>
+    <timer name="tsc" present="yes" mode="native"/>
+  </clock>
+
+  <on_poweroff>destroy</on_poweroff>
+  <on_reboot>restart</on_reboot>
+  <on_crash>destroy</on_crash>
+
+  <!-- Enable S3/S4 ACPI sleep states matching physical desktop/laptop firmware. -->
+  <pm>
+    <suspend-to-mem enabled="yes"/>
+    <suspend-to-disk enabled="yes"/>
+  </pm>
+
+  <devices>
+    <!-- BarelyMetal patched QEMU binary (ACPI/SMBIOS/PCI/HPET/PIT/fw_cfg/NVMe/HDA). -->
+    <emulator>/path/to/qemu/build/qemu-system-x86_64</emulator>
+
+    <!--
+      Storage: SATA AHCI (or NVMe / VFIO NVMe) — avoids VirtIO-blk (VEN_1AF4).
+      BarelyMetal QEMU sanitizes default SATA/SCSI/NVMe model & serial strings.
+    -->
+    <disk type="file" device="disk">
+      <driver name="qemu" type="qcow2"/>
+      <source file="/var/lib/libvirt/images/win11.qcow2"/>
+      <target dev="sda" bus="sata"/>
+      <address type="drive" controller="0" bus="0" target="0" unit="0"/>
+    </disk>
+
+    <!--
+      USB controller: `nec-xhci` (NEC 0x1033:0x0194) or BarelyMetal-patched `qemu-xhci`
+      (auto-matched Intel/AMD xHCI VID/DID), or VFIO-passthrough a physical USB controller.
+    -->
+    <controller type="usb" index="0" model="nec-xhci" ports="15">
+      <address type="pci" domain="0x0000" bus="0x02" slot="0x00" function="0x0"/>
+    </controller>
+
+    <!--
+      Pruned PCIe topology: only expose root ports actually occupied by devices
+      (bus 1 = NIC, bus 2 = USB, bus 3 = VFIO GPU). BarelyMetal QEMU auto-matches
+      pcie-root-port VID/DID to Intel/AMD (replacing Red Hat 0x1B36:0x000C), sets
+      Gen 4 x16 link defaults, and suppresses Red Hat's vendor capability (0x09).
+    -->
+    <controller type="pci" index="0" model="pcie-root"/>
+    <controller type="pci" index="1" model="pcie-root-port">
+      <model name="pcie-root-port"/>
+      <target chassis="1" port="0x10"/>
+      <address type="pci" domain="0x0000" bus="0x00" slot="0x02" function="0x0" multifunction="on"/>
+    </controller>
+    <controller type="pci" index="2" model="pcie-root-port">
+      <model name="pcie-root-port"/>
+      <target chassis="2" port="0x11"/>
+      <address type="pci" domain="0x0000" bus="0x00" slot="0x02" function="0x1"/>
+    </controller>
+    <controller type="pci" index="3" model="pcie-root-port">
+      <model name="pcie-root-port"/>
+      <target chassis="3" port="0x12"/>
+      <address type="pci" domain="0x0000" bus="0x00" slot="0x02" function="0x2"/>
+    </controller>
+
+    <controller type="sata" index="0">
+      <address type="pci" domain="0x0000" bus="0x00" slot="0x1f" function="0x2"/>
+    </controller>
+
+    <!--
+      Network: Intel `e1000e` (avoids VirtIO-net VEN_1AF4) with a real OEM MAC OUI
+      (04:42:1a = ASUSTeK; NEVER use QEMU's default 52:54:00 OUI).
+      Replace `xx:xx:xx` with 3 random hex octets.
+    -->
+    <interface type="network">
+      <mac address="04:42:1a:xx:xx:xx"/>
+      <source network="default"/>
+      <model type="e1000e"/>
+      <address type="pci" domain="0x0000" bus="0x01" slot="0x00" function="0x0"/>
+    </interface>
+
+    <!-- Standard PS/2 input (no `usb-tablet` absolute pointer; use VFIO USB/evdev for mice). -->
+    <input type="mouse" bus="ps2"/>
+    <input type="keyboard" bus="ps2"/>
+
+    <!-- TPM 2.0 CRB (required for Windows 11 + Measured Boot / Secure Boot). -->
+    <tpm model="tpm-crb">
+      <backend type="emulator" version="2.0"/>
+    </tpm>
+
+    <!--
+      No emulated video adapter (avoids QXL / Bochs VGA / VirtIO-GPU -> VM::GPU).
+      Output goes exclusively through the VFIO-passed-through physical GPU below,
+      connected to a real monitor or HDMI/DP EDID dummy plug (avoid VDD/IddSampleDriver).
+    -->
+    <video>
+      <model type="none"/>
+    </video>
+
+    <!--
+      VFIO GPU + HDMI/DP Audio passthrough (update source bus/slot/function to match
+      your host GPU via `lspci -nn`, keeping `.0` + `.1` on one multifunction slot).
+    -->
+    <hostdev mode="subsystem" type="pci" managed="yes">
+      <source>
+        <address domain="0x0000" bus="0x01" slot="0x00" function="0x0"/>
+      </source>
+      <address type="pci" domain="0x0000" bus="0x03" slot="0x00" function="0x0" multifunction="on"/>
+    </hostdev>
+    <hostdev mode="subsystem" type="pci" managed="yes">
+      <source>
+        <address domain="0x0000" bus="0x01" slot="0x00" function="0x1"/>
+      </source>
+      <address type="pci" domain="0x0000" bus="0x03" slot="0x00" function="0x1"/>
+    </hostdev>
+
+    <!--
+      Intentionally OMITTED for 0/84 VMAware parity:
+      - <controller type="virtio-serial"/> & <channel type="spicevmc"/> (VEN_1AF4:1043)
+      - <graphics type="spice"/> & <shmem name="looking-glass"/> (ivshmem VEN_1AF4:1110)
+      - <controller type="pci" model="pcie-to-pci-bridge"/> (only needed for ivshmem)
+      - <input type="tablet" bus="usb"/> (virtual absolute-coordinate pointer)
+      - <sound model="ich9"/> (stock QEMU HDA codec leaks HDAUDIO VEN_1AF4:0022;
+        GPU HDMI/DP audio is already passed through above, or use patched QEMU HDA)
+    -->
+    <watchdog model="itco" action="reset"/>
+
+    <!-- Explicitly disable VirtIO memory balloon (avoids VEN_1AF4:1045). -->
+    <memballoon model="none"/>
+  </devices>
+
+  <qemu:commandline>
+    <!--
+      Optional (required for laptop/mobile NVIDIA GPUs to prevent Error Code 43 when
+      hiding Hyper-V via `-hypervisor`): compile `ssdt-battery.dsl` with `iasl`.
+      See TROUBLESHOOTING.md §2.
+    -->
+    <qemu:arg value="-acpitable"/>
+    <qemu:arg value="file=/var/lib/libvirt/qemu/ssdt-battery.aml"/>
+
+    <!--
+      Raw multi-table physical SMBIOS dump (`/sys/firmware/dmi/tables/DMI`) for full
+      Type 0-41 / OEM 128+ parity (BarelyMetal QEMU walks all tables in the file without
+      appending duplicates). NEVER commit your `dmi_dump` file to git!
+    -->
+    <qemu:arg value="-smbios"/>
+    <qemu:arg value="file=/var/lib/libvirt/qemu/dmi_dump"/>
+  </qemu:commandline>
+</domain>
