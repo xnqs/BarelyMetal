@@ -7,7 +7,7 @@ This guide covers all **Linux host kernel source patches** and **host OS configu
 ## 1. Kernel Source Patches (`arch/x86/kvm/`)
 
 > [!NOTE]
-> All 9 kernel source patches below are applied to [`BarelyMetalLinux`](https://github.com/xnqs/BarelyMetalLinux) (Linux 7.4, verified clean with `W=1` build of `kvm.o`/`kvm-intel.o`/`kvm-amd.o` and `scripts/checkpatch.pl` 0 errors / 0 warnings) and exported via the portable modern-kernel patcher [`patches/linux/apply-barelymetal-kvm.py`](./patches/linux/apply-barelymetal-kvm.py) (supporting Linux `v6.6`–`v7.4+`).
+> All 9 kernel source patches below are applied to [`BarelyMetalLinux`](https://github.com/xnqs/BarelyMetalLinux) (Linux 7.4, verified clean with `W=1` build of `kvm.o`/`kvm-intel.o`/`kvm-amd.o`, `scripts/checkpatch.pl` 0 errors / 0 warnings, and **0/84 VMAware** on Windows 11) and exported via the portable modern-kernel patcher [`patches/linux/apply-barelymetal-kvm.py`](./patches/linux/apply-barelymetal-kvm.py) + regenerated 9-patch series for `v6.6`, `v6.12`, `v6.18`, `v7.2`, `v7.3`, and `v7.4` in [`patches/linux/`](./patches/linux/).
 
 ### A. Out-of-Range / Bogus CPUID Leaf Fallback (`arch/x86/kvm/cpuid.c`)
 - [x] Patch `kvm_cpuid()` so queries to unimplemented/out-of-range leaves (e.g., `0x13371337`, `0x40000000`–`0x4FFFFFFF` when hypervisor leaves are hidden) match your physical CPU vendor:
@@ -72,8 +72,10 @@ This guide covers all **Linux host kernel source patches** and **host OS configu
 - [ ] **KVM Module Options (`/etc/modprobe.d/kvm.conf`)**:
   ```text
   options kvm ignore_msrs=0 report_ignored_msrs=0
-  options kvm_intel nested=1   # if using VBS/nested VMX
+  options kvm_intel nested=1 tsc_compensate=1 tsc_exit_hw_overhead=200
+  options kvm_amd nested=1 rdpru=1 cpuid_passthrough=0 tsc_compensate=1 tsc_exit_hw_overhead=200
   ```
+- [x] **Automate AMD `cpuid_passthrough` Lifecycle via Libvirt Hook**: Install [`hooks/qemu`](./hooks/qemu) to `/etc/libvirt/hooks/qemu` (and optional manual helper [`hooks/cpuid-passthrough-ctl.sh`](./hooks/cpuid-passthrough-ctl.sh)) so `cpuid_passthrough` resets to `0` on VM `prepare`/`stopped`/`release` and enables `1` post-boot (see [TROUBLESHOOTING.md §4](./TROUBLESHOOTING.md#4-spoofed-vm-refuses-to-boot-when-kvm_amdcpuid_passthrough1-amd-svm)).
 - [ ] **1:1 vCPU Pinning & Real-Time Scheduling**: Pin vCPUs and emulator/IO threads to isolated physical cores/SMT siblings and use `FIFO` scheduling priority.
 
 ---

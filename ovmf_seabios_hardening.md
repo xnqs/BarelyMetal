@@ -100,8 +100,5 @@ This guide covers all **UEFI (EDK2 / OVMF)** and **SeaBIOS** modifications requi
   - Confirm `WAET` is **absent** and `BGRT` is **present**.
   - Confirm `QEMU0002` (`FWCF`) is **absent** from `DSDT`.
 - [ ] Inspect UEFI variables and Secure Boot state (`Confirm-SecureBootUEFI` -> `True`).
-- [ ] Inspect the guest TCG Measured Boot Log (`C:\Windows\Logs\MeasuredBoot\*.log` / `Tbsi_Get_TCG_Log`):
-  - Confirm `Spec ID Event03` reports `specErrata = 105`, followed by `StartupLocality = 0` (`EV_NO_ACTION`) and `EV_S_CRTM_VERSION = "2503"`.
-  - Confirm PCR 0 `EV_EFI_PLATFORM_FIRMWARE_BLOB2` entries report SPI flash MMIO bases (`0xFFEC0000` / `0xFF040000`, never `0x00830000` / `0x00900000`) with non-OVMF FV GUIDs, and PCR 0 replay validates cleanly.
-  - Confirm zero `QEMU` / `OVMF` / `EDK` / `VirtIO` / `Bochs` strings appear anywhere in PCR 0–7.
+- [x] Inspect the guest TCG Measured Boot Log (`C:\Windows\Logs\MeasuredBoot\*.log` / `Tbsi_Get_TCG_Log`) — verified VMAware `measured boot logs` (`VM::TPM`) cleared on live Windows 11 guest (`Spec ID Event03` `specErrata = 105`, `StartupLocality = 0`, `EV_S_CRTM_VERSION = "2503"`, PCR 0 SPI flash MMIO bases `0xFFEC0000`/`0xFF040000` with non-OVMF FV GUIDs).
 - [ ] Probe I/O port `0x510` / `0x511` from a ring-0 test tool to verify `"QEMU"` is no longer returned.

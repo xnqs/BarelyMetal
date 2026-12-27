@@ -121,7 +121,89 @@ Keep `<feature policy="disable" name="hypervisor"/>` with no `<hyperv>` or `hype
 
 ---
 
-## 4. Quick Diagnostic Reference
+## 4. Spoofed VM Refuses to Boot When `kvm_amd.cpuid_passthrough=1` (AMD SVM)
+
+### Symptoms
+- A hardened VM with `<feature policy="disable" name="hypervisor"/>` hangs or fails to boot during OVMF / early Windows initialization when `/sys/module/kvm_amd/parameters/cpuid_passthrough` is set to `1` (`Y`) before VM startup.
+- Unspoofed VMs (which keep the hypervisor CPUID bit enabled) continue booting normally on the same host.
+
+### Root Cause
+1. Patch 9 gates `cpuid_passthrough` on `!kvm_guest_has_hypervisor(vcpu)`, so unspoofed VMs ignore the parameter entirely.
+2. On a spoofed VM, OVMF enters 64-bit long mode (`is_long_mode(vcpu) == true`) early in UEFI DXE—*before* `winload.efi` and `ntoskrnl` finish SMP bring-up, APIC/x2APIC enumeration, `XSAVE`, and CPU feature initialization.
+3. Clearing `INTERCEPT_CPUID` during cold boot exposes raw host physical APIC IDs and unfiltered host CPUID feature bits prematurely, causing OVMF or early Windows boot to hang.
+4. Once Windows reaches the desktop, flipping `cpuid_passthrough=1` at runtime is safe and clears both VMAware's cross-core `timing anomalies` (`VM::TIMER`) and `CPUID signatures`.
+
+### Fix: Automate `cpuid_passthrough` with the BarelyMetal Libvirt Hook
+Keep `cpuid_passthrough=0` as the default in `/etc/modprobe.d/kvm.conf` and install [`hooks/qemu`](./hooks/qemu):
+
+1. **Install the libvirt QEMU hook:**
+   ```bash
+   sudo install -Dm 0755 hooks/qemu /etc/libvirt/hooks/qemu
+   sudo systemctl restart libvirtd   # or: sudo systemctl restart virtqemud
+   ```
+   - On **`prepare/begin`**, **`stopped/end`**, and **`release/end`**, the hook cancels any pending timer and resets `cpuid_passthrough=0` so cold boots always start cleanly.
+   - On **`started/begin`**, the hook spawns a detached background timer (`BOOT_DELAY_SECONDS=45` by default, bound to the exact QEMU PID) that flips `cpuid_passthrough=1` once Windows has booted.
+   - By default it matches `win11-spoofed` **and** auto-detects any domain XML containing `<feature policy="disable" name="hypervisor"/>`. Edit `TARGET_VMS`, `BOOT_DELAY_SECONDS`, or `AUTO_ENABLE` at the top of `/etc/libvirt/hooks/qemu` if needed (set `AUTO_ENABLE=0` if you prefer enabling `1` manually via [`hooks/cpuid-passthrough-ctl.sh`](./hooks/cpuid-passthrough-ctl.sh)).
+   - Safe on Intel hosts and unpatched kernels (exits `0` immediately if `/sys/module/kvm_amd/parameters/cpuid_passthrough` does not exist).
+2. **Watch hook activity:**
+   ```bash
+   journalctl -t barelymetal-hook -f
+   ```
+3. **Important caveat — In-guest Windows Restart (`Start → Restart`):**
+   - An in-guest warm reboot keeps the same QEMU PID alive and does **not** invoke libvirt hooks, leaving `cpuid_passthrough=1` during OVMF reset and hanging reboot.
+   - Always use **Shut Down** instead of **Restart** (so libvirt fires `stopped`/`release` and resets `cpuid_passthrough=0`), **or** flip it off from the host right before clicking Restart:
+     ```bash
+     sudo ./hooks/cpuid-passthrough-ctl.sh off
+     ```
+4. **Stability tip (1:1 vCPU pinning):**
+   - Pin guest vCPUs 1:1 to physical cores/SMT sibling pairs via `<cputune><vcpupin .../></cputune>` so raw host `CPUID` APIC IDs align with each vCPU's virtual APIC ID while `cpuid_passthrough=1` is active.
+
+---
+
+## 5. Residual VMAware & PAFish Detections After Hardening
+
+### A. `virtual GPUs` (`VM::GPU`) and `PCI vendor/device ID` (`VM::PCI_VM`)
+Two common culprits can keep `virtual GPUs` or `PCI vendor/device ID` firing even after switching to `<video><model type="none"/></video>` and removing `virtio-serial`, `spicevmc`, `memballoon`, and `ivshmem-plain`:
+
+1. **Live `VEN_1AF4` HDA Audio Codec from `<sound model="ich9">`:**
+   - Stock QEMU's `hw/audio/hda-codec.c` hardcodes Red Hat's `0x1AF4` vendor ID and `0x1AF40022` subsystem ID, exposing an **active (`Status: OK`)** `HDAUDIO\FUNC_01&VEN_1AF4&DEV_0022&SUBSYS_1AF40022&REV_1001` device inside Windows!
+   - **Fix:** Remove `<sound model="ich9">` / `<audio id="1" type="none"/>` from your domain XML (your passthrough GPU already provides HDMI/DP audio), **or** rebuild BarelyMetal QEMU (`hw/audio/hda-codec.c` & `hda-codec-common.h` now spoof Realtek `0x10EC` / ASUS `0x10438694`), then purge the old `VEN_1AF4` ghost entry below.
+2. **Ghost Windows Registry devices & Looking Glass Virtual Display Drivers:**
+   - Windows permanently retains removed/re-addressed PCI, ACPI, SCSI, and Display hardware as hidden `Status: Unknown` ghost entries (`SUBSYS_11001AF4`, `VEN_1AF4`, `VEN_1B36`, `VEN_1234`, `MFG_QEMU`, `ACPI\QEMU0002`, `SCSI\*QEMU*`, ghost `Microsoft Basic Display Adapter`), and any Looking Glass **Virtual Display Driver (VDD / IddSampleDriver)** directly triggers `virtual GPUs`.
+
+Run in an **Admin PowerShell** inside Windows to audit and safely clean all non-present (`Status -eq 'Unknown'`) ghost devices:
+
+```powershell
+# 1. Inspect all Display adapters (present + hidden) and Display class registry keys
+Get-PnpDevice -Class Display | Format-Table Status,FriendlyName,InstanceId -AutoSize
+Get-ItemProperty "HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}\00*" -ErrorAction SilentlyContinue |
+  Select-Object PSChildName,DriverDesc,ProviderName,MatchingDeviceId
+
+# 2. Check for any live or ghost virtual/QEMU devices (including HDAUDIO VEN_1AF4)
+Get-PnpDevice | Where-Object { $_.InstanceId -match 'SUBSYS_11001AF4|VEN_1AF4|VEN_1B36|VEN_1234|QEMU' } |
+  Format-Table Status,Class,FriendlyName,InstanceId -AutoSize
+
+# 3. Remove all non-present (Unknown) ghost virtual/QEMU devices
+Get-PnpDevice | Where-Object {
+  $_.Status -eq 'Unknown' -and $_.InstanceId -match 'SUBSYS_11001AF4|VEN_1AF4|VEN_1B36|VEN_1234|QEMU'
+} | ForEach-Object { pnputil /remove-device $_.InstanceId }
+```
+
+For full **`0/84`** parity, uninstall any Virtual Display Driver (use a physical monitor or HDMI/DP EDID dummy plug), remove ghost `Microsoft Basic Display Adapter` entries (Device Manager → *View → Show hidden devices*), or perform a fresh Windows install once your PCI/firmware layout is finalized.
+
+### B. `system timers` (`VM::CLOCK`) — Keep HPET Enabled with Patched QEMU
+With BarelyMetal QEMU Pass 1+2 (`HPET` at 14.31818 MHz + `TIMR` `PNP0100` PIT in DSDT), keep **`<timer name="hpet" present="yes"/>`** in `<clock>`. Disabling HPET (`present="no"`) hides `ACPI\PNP0103`, causing `VM::CLOCK` to flag a missing bare-metal timer. Verify inside Windows that both timers are present and healthy:
+
+```powershell
+Get-PnpDevice | Where-Object { $_.InstanceId -match "PNP0100|PNP0103" } | Format-Table Status,FriendlyName,InstanceId -AutoSize
+```
+
+### C. PAFish `"Checking operating system uptime using GetTickCount()..."`
+This is **not** a hypervisor or timer leak. PAFish flags any Windows session with uptime under **12 minutes** (`GetTickCount() < 720000` ms) as a generic anti-sandbox heuristic. Leave the VM running for 12+ minutes and re-run PAFish—the check will pass cleanly.
+
+---
+
+## 6. Quick Diagnostic Reference
 
 When isolating VFIO/GPU or KVM issues between a stock VM and a hardened VM:
 
@@ -131,9 +213,15 @@ When isolating VFIO/GPU or KVM issues between a stock VM and a hardened VM:
   ```bash
   dmesg | grep -iE 'vfio|kvm|rdmsr|wrmsr|bar' | tail -n 40
   ```
-- **Rule out KVM TSC timing compensation at runtime (no host reboot required):**
+- **Check BarelyMetal KVM module parameters & libvirt hook logs (AMD host; use `kvm_intel` on Intel hosts):**
   ```bash
-  # Disable temporarily (use kvm_intel on Intel hosts)
+  grep . /sys/module/kvm/parameters/ignore_msrs \
+         /sys/module/kvm_amd/parameters/{tsc_compensate,tsc_exit_hw_overhead,rdpru,cpuid_passthrough} 2>/dev/null
+  journalctl -t barelymetal-hook -n 20 --no-pager
+  ```
+- **Toggle runtime `cpuid_passthrough` or `tsc_compensate` without rebooting the host:**
+  ```bash
+  sudo ./hooks/cpuid-passthrough-ctl.sh status   # or: on | off
   echo 0 | sudo tee /sys/module/kvm_amd/parameters/tsc_compensate
   ```
   Always perform a full VM power-off and cold start after XML or module parameter changes.
