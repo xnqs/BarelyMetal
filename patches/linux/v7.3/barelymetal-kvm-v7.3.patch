@@ -16,7 +16,27 @@ diff --git a/arch/x86/include/asm/kvm_host.h b/arch/x86/include/asm/kvm_host.h
 diff --git a/arch/x86/kvm/cpuid.c b/arch/x86/kvm/cpuid.c
 --- a/arch/x86/kvm/cpuid.c
 +++ b/arch/x86/kvm/cpuid.c
-@@ -2075,7 +2075,8 @@
+@@ -1162,6 +1162,7 @@
+ 	kvm_cpu_cap_init(CPUID_8000_0008_EBX,
+ 		F(CLZERO),
+ 		F(XSAVEERPTR),
++		VENDOR_F(RDPRU),
+ 		F(WBNOINVD),
+ 		F(AMD_IBPB),
+ 		F(AMD_IBRS),
+@@ -1829,7 +1830,10 @@
+ 
+ 		entry->eax = phys_as | (virt_as << 8) | (g_phys_as << 16);
+ 		entry->ecx &= ~(GENMASK(31, 16) | GENMASK(11, 8));
+-		entry->edx = 0;
++		if (kvm_cpu_cap_has(X86_FEATURE_RDPRU))
++			entry->edx &= GENMASK(23, 16);
++		else
++			entry->edx = 0;
+ 		cpuid_entry_override(entry, CPUID_8000_0008_EBX);
+ 		break;
+ 	}
+@@ -2075,7 +2079,8 @@
  		return NULL;
  
  	if (function >= 0x40000000 && function <= 0x4fffffff)
@@ -26,14 +46,16 @@ diff --git a/arch/x86/kvm/cpuid.c b/arch/x86/kvm/cpuid.c
  	else if (function >= 0xc0000000)
  		class = kvm_find_cpuid_entry(vcpu, 0xc0000000);
  	else
-@@ -2110,7 +2111,12 @@
+@@ -2110,7 +2115,14 @@
  	if (vcpu->arch.cpuid_dynamic_bits_dirty)
  		kvm_update_cpuid_runtime(vcpu);
  
 -	entry = kvm_find_cpuid_entry_index(vcpu, function, index);
 +	if (!exact_only &&
-+	    function >= 0x40000000 && function <= 0x4fffffff &&
-+	    !kvm_guest_has_hypervisor(vcpu))
++	    ((function >= 0x40000000 && function <= 0x4fffffff &&
++	      !kvm_guest_has_hypervisor(vcpu)) ||
++	     (function == 0x8000000a &&
++	      !guest_cpu_cap_has(vcpu, X86_FEATURE_SVM))))
 +		entry = NULL;
 +	else
 +		entry = kvm_find_cpuid_entry_index(vcpu, function, index);
@@ -57,6 +79,18 @@ diff --git a/arch/x86/kvm/cpuid.h b/arch/x86/kvm/cpuid.h
  static inline int guest_cpuid_family(struct kvm_vcpu *vcpu)
  {
  	struct kvm_cpuid_entry2 *best;
+diff --git a/arch/x86/kvm/emulate.c b/arch/x86/kvm/emulate.c
+--- a/arch/x86/kvm/emulate.c
++++ b/arch/x86/kvm/emulate.c
+@@ -3977,7 +3977,7 @@
+ 
+ static const struct opcode group7_rm0[] = {
+ 	N,
+-	I(SrcNone | Priv | EmulateOnUD,	em_hypercall),
++	I(SrcNone | Priv | PrivUD | EmulateOnUD, em_hypercall),
+ 	N, N, N, N, N, N,
+ };
+ 
 diff --git a/arch/x86/kvm/msrs.c b/arch/x86/kvm/msrs.c
 --- a/arch/x86/kvm/msrs.c
 +++ b/arch/x86/kvm/msrs.c
@@ -174,29 +208,283 @@ diff --git a/arch/x86/kvm/msrs.c b/arch/x86/kvm/msrs.c
  	case MSR_K7_EVNTSEL0 ... MSR_K7_EVNTSEL3:
  	case MSR_K7_PERFCTR0 ... MSR_K7_PERFCTR3:
  	case MSR_P6_PERFCTR0 ... MSR_P6_PERFCTR1:
+diff --git a/arch/x86/kvm/svm/nested.c b/arch/x86/kvm/svm/nested.c
+--- a/arch/x86/kvm/svm/nested.c
++++ b/arch/x86/kvm/svm/nested.c
+@@ -171,6 +171,9 @@
+ 
+ 	for (i = 0; i < MAX_INTERCEPT; i++)
+ 		vmcb02->control.intercepts[i] |= vmcb12_ctrl->intercepts[i];
++
++	/* Never allow L1 CPUID passthrough to leak into nested L2 guests. */
++	vmcb_set_intercept(&vmcb02->control, INTERCEPT_CPUID);
+ 
+ 	/* If SMI is not intercepted, ignore guest SMI intercept as well  */
+ 	if (!intercept_smi)
 diff --git a/arch/x86/kvm/svm/svm.c b/arch/x86/kvm/svm/svm.c
 --- a/arch/x86/kvm/svm/svm.c
 +++ b/arch/x86/kvm/svm/svm.c
-@@ -164,6 +164,12 @@
- 
+@@ -165,6 +165,12 @@
  static int __ro_after_init tsc_scaling = true;
  module_param(tsc_scaling, int, 0444);
-+
+ 
 +static bool __read_mostly tsc_compensate = true;
 +module_param(tsc_compensate, bool, 0644);
 +
 +static unsigned int __read_mostly tsc_exit_hw_overhead = 200;
 +module_param(tsc_exit_hw_overhead, uint, 0644);
- 
++
  module_param(enable_device_posted_irqs, bool, 0444);
  
-@@ -4475,6 +4481,23 @@
+ bool __read_mostly dump_invalid_vmcb;
+@@ -176,6 +182,12 @@
+ 
+ bool __ro_after_init vnmi = true;
+ module_param(vnmi, bool, 0444);
++
++static bool __ro_after_init rdpru = true;
++module_param(rdpru, bool, 0444);
++
++static bool __read_mostly cpuid_passthrough;
++module_param(cpuid_passthrough, bool, 0644);
+ 
+ module_param(enable_mediated_pmu, bool, 0444);
+ 
+@@ -205,6 +217,37 @@
+ #else
+ 	return PT32E_ROOT_LEVEL;
+ #endif
++}
++
++static void svm_recalc_gp_intercept(struct kvm_vcpu *vcpu)
++{
++	struct vcpu_svm *svm = to_svm(vcpu);
++	bool intercept;
++
++	/*
++	 * Never intercept #GP for SEV guests, as KVM cannot decrypt guest
++	 * memory to inspect the faulting instruction.
++	 */
++	if (is_sev_guest(vcpu)) {
++		clr_exception_intercept(svm, GP_VECTOR);
++		return;
++	}
++
++	/*
++	 * Intercept #GP when needed for VMware backdoor, for the nested SVM
++	 * #GP erratum (EFER.SVME=1), or when hypervisor presence is hidden and
++	 * guest EFER.SVME=0 so Ring-3 SVM instructions fault with #UD instead
++	 * of leaking hardware #GP(0) from VMCB's forced EFER.SVME=1.
++	 */
++	intercept = enable_vmware_backdoor ||
++		    ((vcpu->arch.efer & EFER_SVME) ?
++		     svm_gp_erratum_intercept :
++		     !kvm_guest_has_hypervisor(vcpu));
++
++	if (intercept)
++		set_exception_intercept(svm, GP_VECTOR);
++	else
++		clr_exception_intercept(svm, GP_VECTOR);
+ }
+ 
+ int svm_set_efer(struct kvm_vcpu *vcpu, u64 efer)
+@@ -237,9 +280,6 @@
+ 				kvm_make_request(KVM_REQ_TRIPLE_FAULT, vcpu);
+ 
+ 			svm_leave_nested(vcpu);
+-			/* #GP intercept is still needed for vmware backdoor */
+-			if (!enable_vmware_backdoor)
+-				clr_exception_intercept(svm, GP_VECTOR);
+ 
+ 			/*
+ 			 * Free the nested guest state, unless we are in SMM.
+@@ -256,15 +296,9 @@
+ 				vcpu->arch.efer = old_efer;
+ 				return ret;
+ 			}
+-
+-			/*
+-			 * Never intercept #GP for SEV guests, KVM can't
+-			 * decrypt guest memory to workaround the erratum.
+-			 */
+-			if (svm_gp_erratum_intercept && !is_sev_guest(vcpu))
+-				set_exception_intercept(svm, GP_VECTOR);
+ 		}
+ 
++		svm_recalc_gp_intercept(vcpu);
+ 		svm_pmu_handle_nested_transition(svm);
+ 		kvm_make_request(KVM_REQ_RECALC_INTERCEPTS, vcpu);
+ 	}
+@@ -1031,6 +1065,56 @@
+ 	       kvm_apic_has_pending_init_or_sipi(&svm->vcpu);
+ }
+ 
++static void svm_recalc_ud_intercept(struct kvm_vcpu *vcpu)
++{
++	struct vcpu_svm *svm = to_svm(vcpu);
++
++	if (is_sev_guest(vcpu)) {
++		clr_exception_intercept(svm, UD_VECTOR);
++		return;
++	}
++
++	/*
++	 * When hypervisor presence is hidden on a same-vendor AMD guest whose
++	 * host natively supports MOVBE and RDPID (and forced emulation prefix
++	 * is disabled), no #UD instruction emulation is needed.  Clearing the
++	 * #UD intercept lets hardware deliver #UD natively without a VM-Exit.
++	 */
++	if (!kvm_guest_has_hypervisor(vcpu) &&
++	    guest_cpuid_is_amd_compatible(vcpu) &&
++	    boot_cpu_has(X86_FEATURE_MOVBE) &&
++	    boot_cpu_has(X86_FEATURE_RDPID) &&
++	    !READ_ONCE(force_emulation_prefix))
++		clr_exception_intercept(svm, UD_VECTOR);
++	else
++		set_exception_intercept(svm, UD_VECTOR);
++}
++
++static inline bool svm_want_cpuid_passthrough(struct kvm_vcpu *vcpu)
++{
++	struct vcpu_svm *svm = to_svm(vcpu);
++
++	return READ_ONCE(cpuid_passthrough) &&
++	       svm->cpuid_passthrough_eligible &&
++	       !is_guest_mode(vcpu) &&
++	       !cpuid_fault_enabled(vcpu) &&
++	       is_long_mode(vcpu);
++}
++
++static inline void svm_sync_cpuid_passthrough(struct kvm_vcpu *vcpu)
++{
++	struct vcpu_svm *svm = to_svm(vcpu);
++	bool want = svm_want_cpuid_passthrough(vcpu);
++
++	if (unlikely(want != svm->cpuid_passthrough_active)) {
++		svm->cpuid_passthrough_active = want;
++		if (want)
++			svm_clr_intercept(svm, INTERCEPT_CPUID);
++		else
++			svm_set_intercept(svm, INTERCEPT_CPUID);
++	}
++}
++
+ /* Evaluate instruction intercepts that depend on guest CPUID features. */
+ static void svm_recalc_instruction_intercepts(struct kvm_vcpu *vcpu)
+ {
+@@ -1053,6 +1137,13 @@
+ 			svm_clr_intercept(svm, INTERCEPT_RDTSCP);
+ 		else
+ 			svm_set_intercept(svm, INTERCEPT_RDTSCP);
++	}
++
++	if (kvm_cpu_cap_has(X86_FEATURE_RDPRU)) {
++		if (guest_cpu_cap_has(vcpu, X86_FEATURE_RDPRU))
++			svm_clr_intercept(svm, INTERCEPT_RDPRU);
++		else
++			svm_set_intercept(svm, INTERCEPT_RDPRU);
+ 	}
+ 
+ 	/*
+@@ -1102,6 +1193,13 @@
+ 		}
+ 	}
+ 
++	svm_recalc_gp_intercept(vcpu);
++	svm_recalc_ud_intercept(vcpu);
++
++	svm->cpuid_passthrough_eligible = !kvm_guest_has_hypervisor(vcpu) &&
++					  !is_sev_guest(vcpu);
++	svm_sync_cpuid_passthrough(vcpu);
++
+ 	if (kvm_need_rdpmc_intercept(vcpu))
+ 		svm_set_intercept(svm, INTERCEPT_RDPMC);
+ 	else
+@@ -1154,6 +1252,7 @@
+ 	svm_set_intercept(svm, INTERCEPT_SELECTIVE_CR0);
+ 	svm_set_intercept(svm, INTERCEPT_RDPMC);
+ 	svm_set_intercept(svm, INTERCEPT_CPUID);
++	svm->cpuid_passthrough_active = false;
+ 	svm_set_intercept(svm, INTERCEPT_INVD);
+ 	svm_set_intercept(svm, INTERCEPT_INVLPG);
+ 	svm_set_intercept(svm, INTERCEPT_INVLPGA);
+@@ -2288,7 +2387,9 @@
+ 	if (ctxt->b != 0x1 || ctxt->opcode_len != 2)
+ 		return 0;
+ 
+-	BUILD_BUG_ON(!SVM_EXIT_VMRUN || !SVM_EXIT_VMLOAD || !SVM_EXIT_VMSAVE);
++	BUILD_BUG_ON(!SVM_EXIT_VMRUN || !SVM_EXIT_VMLOAD || !SVM_EXIT_VMSAVE ||
++		     !SVM_EXIT_STGI || !SVM_EXIT_CLGI || !SVM_EXIT_SKINIT ||
++		     !SVM_EXIT_INVLPGA);
+ 
+ 	switch (ctxt->modrm) {
+ 	case 0xd8: /* VMRUN */
+@@ -2297,6 +2398,14 @@
+ 		return SVM_EXIT_VMLOAD;
+ 	case 0xdb: /* VMSAVE */
+ 		return SVM_EXIT_VMSAVE;
++	case 0xdc: /* STGI */
++		return SVM_EXIT_STGI;
++	case 0xdd: /* CLGI */
++		return SVM_EXIT_CLGI;
++	case 0xde: /* SKINIT */
++		return SVM_EXIT_SKINIT;
++	case 0xdf: /* INVLPGA */
++		return SVM_EXIT_INVLPGA;
+ 	default:
+ 		break;
+ 	}
+@@ -2305,12 +2414,14 @@
+ }
+ 
+ /*
+- * #GP handling code. Note that #GP can be triggered under the following two
+- * cases:
++ * #GP handling code. Note that #GP can be triggered under the following cases:
+  *   1) SVM VM-related instructions (VMRUN/VMSAVE/VMLOAD) that trigger #GP on
+  *      some AMD CPUs when EAX of these instructions are in the reserved memory
+  *      regions (e.g. SMM memory on host).
+- *   2) VMware backdoor
++ *   2) SVM instructions (VMRUN/VMLOAD/VMSAVE/STGI/CLGI/SKINIT/INVLPGA)
++ *      executed at CPL > 0 while guest EFER.SVME=0 (hardware forces SVME=1 in
++ *      the VMCB and raises #GP(0) instead of #UD).
++ *   3) VMware backdoor
+  */
+ static int gp_interception(struct kvm_vcpu *vcpu)
+ {
+@@ -2318,8 +2429,12 @@
+ 	u32 error_code = svm->vmcb->control.exit_info_1;
+ 	u64 svm_exit_code;
+ 
+-	/* Both #GP cases have zero error_code */
++	/* Handled #GP cases all have zero error_code */
+ 	if (error_code)
++		goto reinject;
++
++	/* Do not inspect RIP if #GP occurred while vectoring another event. */
++	if (svm->vmcb->control.exit_int_info & SVM_EXITINTINFO_VALID)
+ 		goto reinject;
+ 
+ 	/* Decode the instruction for usage later */
+@@ -2335,7 +2450,10 @@
+ 		if (nested_svm_check_permissions(vcpu))
+ 			return 1;
+ 
+-		if (!page_address_valid(vcpu, kvm_rax_read(vcpu)))
++		if ((svm_exit_code == SVM_EXIT_VMRUN ||
++		     svm_exit_code == SVM_EXIT_VMLOAD ||
++		     svm_exit_code == SVM_EXIT_VMSAVE) &&
++		    !page_address_valid(vcpu, kvm_rax_read(vcpu)))
+ 			goto reinject;
+ 
+ 		/*
+@@ -4475,6 +4593,23 @@
  	guest_state_exit_irqoff();
  }
  
 +static inline bool svm_exit_needs_tsc_comp(struct vcpu_svm *svm)
 +{
-+	if (!tsc_compensate)
++	if (!READ_ONCE(tsc_compensate))
 +		return false;
 +
 +	switch (svm->vmcb->control.exit_code) {
@@ -214,31 +502,55 @@ diff --git a/arch/x86/kvm/svm/svm.c b/arch/x86/kvm/svm/svm.c
  static __no_kcsan fastpath_t svm_vcpu_run(struct kvm_vcpu *vcpu, u64 run_flags)
  {
  	bool force_immediate_exit = run_flags & KVM_RUN_FORCE_IMMEDIATE_EXIT;
-@@ -4559,6 +4582,13 @@
+@@ -4535,6 +4670,8 @@
  
- 	kvm_wait_lapic_expire(vcpu);
+ 	svm_hv_update_vp_id(svm->vmcb, vcpu);
  
-+	if ((tsc_compensate || vcpu->arch.tsc_slew_debt) &&
-+	    kvm_tsc_comp_apply(vcpu, tsc_exit_hw_overhead)) {
++	svm_sync_cpuid_passthrough(vcpu);
++
+ 	/*
+ 	 * Run with all-zero DR6 unless the guest can write DR6 freely, so that
+ 	 * KVM can get the exact cause of a #DB.  Note, loading guest DR6 from
+@@ -4568,7 +4705,18 @@
+ 	if (!cpu_feature_enabled(X86_FEATURE_V_SPEC_CTRL))
+ 		x86_spec_ctrl_set_guest(svm->virt_spec_ctrl);
+ 
++	if ((READ_ONCE(tsc_compensate) || vcpu->arch.tsc_slew_debt) &&
++	    kvm_tsc_comp_apply(vcpu, READ_ONCE(tsc_exit_hw_overhead))) {
 +		svm->vmcb01.ptr->control.tsc_offset = vcpu->arch.l1_tsc_offset;
 +		svm->vmcb->control.tsc_offset = vcpu->arch.tsc_offset;
 +		vmcb_mark_dirty(svm->vmcb, VMCB_INTERCEPTS);
 +	}
 +
- 	/*
- 	 * If this vCPU has touched SPEC_CTRL, restore the guest's value if
- 	 * it's non-zero. Since vmentry is serialising on affected CPUs, there
-@@ -4572,6 +4602,10 @@
- 
- 	if (!cpu_feature_enabled(X86_FEATURE_V_SPEC_CTRL))
- 		x86_spec_ctrl_restore_host(svm->virt_spec_ctrl);
+ 	svm_vcpu_enter_exit(vcpu, enter_flags);
 +
 +	kvm_tsc_comp_record_exit(vcpu,
 +		!svm_is_vmrun_failure(svm->vmcb->control.exit_code) &&
 +		svm_exit_needs_tsc_comp(svm));
  
- 	/* SEV-ES guests must use the CR write traps to track CR registers. */
- 	if (!is_sev_es_guest(vcpu)) {
+ 	if (!cpu_feature_enabled(X86_FEATURE_V_SPEC_CTRL))
+ 		x86_spec_ctrl_restore_host(svm->virt_spec_ctrl);
+@@ -5568,6 +5716,8 @@
+ 		kvm_caps.has_bus_lock_exit = true;
+ 
+ 	/* CPUID 0x80000008 */
++	if (rdpru)
++		kvm_cpu_cap_check_and_set(X86_FEATURE_RDPRU);
+ 	if (boot_cpu_has(X86_FEATURE_LS_CFG_SSBD) ||
+ 	    boot_cpu_has(X86_FEATURE_AMD_SSBD))
+ 		kvm_cpu_cap_set(X86_FEATURE_VIRT_SSBD);
+diff --git a/arch/x86/kvm/svm/svm.h b/arch/x86/kvm/svm/svm.h
+--- a/arch/x86/kvm/svm/svm.h
++++ b/arch/x86/kvm/svm/svm.h
+@@ -365,6 +365,8 @@
+ 	bool avic_irq_window;
+ 	bool x2avic_msrs_intercepted;
+ 	bool lbr_msrs_intercepted;
++	bool cpuid_passthrough_eligible;
++	bool cpuid_passthrough_active;
+ 
+ 	/* Guest GIF value, used when vGIF is not enabled */
+ 	bool guest_gif;
 diff --git a/arch/x86/kvm/vmx/vmx.c b/arch/x86/kvm/vmx/vmx.c
 --- a/arch/x86/kvm/vmx/vmx.c
 +++ b/arch/x86/kvm/vmx/vmx.c
@@ -350,7 +662,7 @@ diff --git a/arch/x86/kvm/vmx/vmx.c b/arch/x86/kvm/vmx/vmx.c
  
 +static inline bool vmx_exit_needs_tsc_comp(struct kvm_vcpu *vcpu)
 +{
-+	if (!tsc_compensate)
++	if (!READ_ONCE(tsc_compensate))
 +		return false;
 +
 +	switch (to_vmx(vcpu)->exit_reason.basic) {
@@ -371,8 +683,8 @@ diff --git a/arch/x86/kvm/vmx/vmx.c b/arch/x86/kvm/vmx/vmx.c
  
  	kvm_wait_lapic_expire(vcpu);
  
-+	if ((tsc_compensate || vcpu->arch.tsc_slew_debt) &&
-+	    kvm_tsc_comp_apply(vcpu, tsc_exit_hw_overhead))
++	if ((READ_ONCE(tsc_compensate) || vcpu->arch.tsc_slew_debt) &&
++	    kvm_tsc_comp_apply(vcpu, READ_ONCE(tsc_exit_hw_overhead)))
 +		vmcs_write64(TSC_OFFSET, vcpu->arch.tsc_offset);
 +
  	/* The actual VMENTER/EXIT is in the .noinstr.text section. */
@@ -404,7 +716,18 @@ diff --git a/arch/x86/kvm/x86.c b/arch/x86/kvm/x86.c
  
  #include <trace/events/ipi.h>
  #include <trace/events/kvm.h>
-@@ -1182,6 +1183,8 @@
+@@ -198,8 +199,9 @@
+  * enable forced emulation).
+  */
+ #define KVM_FEP_CLEAR_RFLAGS_RF	BIT(1)
+-static int __read_mostly force_emulation_prefix;
++int __read_mostly force_emulation_prefix;
+ module_param(force_emulation_prefix, int, 0644);
++EXPORT_SYMBOL_FOR_KVM_INTERNAL(force_emulation_prefix);
+ 
+ int __read_mostly pi_inject_timer = -1;
+ module_param(pi_inject_timer, bint, 0644);
+@@ -1182,6 +1184,8 @@
  				   l1_offset);
  
  	vcpu->arch.l1_tsc_offset = l1_offset;
@@ -413,7 +736,7 @@ diff --git a/arch/x86/kvm/x86.c b/arch/x86/kvm/x86.c
  
  	/*
  	 * If we are here because L1 chose not to trap WRMSR to TSC then
-@@ -7442,11 +7445,21 @@
+@@ -7442,11 +7446,21 @@
  
  int kvm_emulate_hypercall(struct kvm_vcpu *vcpu)
  {
@@ -435,7 +758,7 @@ diff --git a/arch/x86/kvm/x86.c b/arch/x86/kvm/x86.c
  
  	return __kvm_emulate_hypercall(vcpu, kvm_x86_call(get_cpl)(vcpu),
  				       complete_hypercall_exit);
-@@ -7460,10 +7473,14 @@
+@@ -7460,10 +7474,14 @@
  	unsigned long rip = kvm_rip_read(vcpu);
  
  	/*
@@ -454,7 +777,7 @@ diff --git a/arch/x86/kvm/x86.c b/arch/x86/kvm/x86.c
  		ctxt->exception.error_code_valid = false;
  		ctxt->exception.vector = UD_VECTOR;
  		ctxt->have_exception = true;
-@@ -9347,6 +9364,7 @@
+@@ -9347,6 +9365,7 @@
  	int r;
  
  	vcpu->arch.last_vmentry_cpu = -1;
@@ -489,7 +812,7 @@ diff --git a/arch/x86/kvm/x86.h b/arch/x86/kvm/x86.h
 +{
 +	if (should_comp && !is_guest_mode(vcpu) &&
 +	    !vcpu->arch.guest_tsc_protected) {
-+		vcpu->arch.tsc_exit_start = rdtsc();
++		vcpu->arch.tsc_exit_start = rdtsc_ordered();
 +		vcpu->arch.tsc_comp_pending = true;
 +	} else {
 +		vcpu->arch.tsc_comp_pending = false;
@@ -505,7 +828,7 @@ diff --git a/arch/x86/kvm/x86.h b/arch/x86/kvm/x86.h
 +		return false;
 +	}
 +
-+	now = rdtsc();
++	now = rdtsc_ordered();
 +
 +	if (vcpu->arch.tsc_comp_pending) {
 +		u64 elapsed = (now > vcpu->arch.tsc_exit_start) ?
@@ -514,7 +837,6 @@ diff --git a/arch/x86/kvm/x86.h b/arch/x86/kvm/x86.h
 +		u64 total_cost = elapsed + hw_overhead;
 +
 +		vcpu->arch.tsc_comp_pending = false;
-+		vcpu->arch.tsc_last_comp_tsc = now;
 +
 +		if (total_cost > fake_cost) {
 +			u64 sub = min_t(u64, total_cost - fake_cost, 500000ULL);
@@ -535,6 +857,7 @@ diff --git a/arch/x86/kvm/x86.h b/arch/x86/kvm/x86.h
 +				vcpu->arch.l1_tsc_offset -= sub;
 +				vcpu->arch.tsc_offset -= sub;
 +				vcpu->arch.tsc_slew_debt += sub;
++				vcpu->arch.tsc_last_comp_tsc = now;
 +				return true;
 +			}
 +		}
@@ -560,3 +883,11 @@ diff --git a/arch/x86/kvm/x86.h b/arch/x86/kvm/x86.h
  }
  
  int kvm_read_guest_virt(struct kvm_vcpu *vcpu,
+@@ -715,6 +803,7 @@
+ extern unsigned int min_timer_period_us;
+ 
+ extern bool enable_vmware_backdoor;
++extern int force_emulation_prefix;
+ 
+ extern int pi_inject_timer;
+ 

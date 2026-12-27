@@ -1,0 +1,96 @@
+Subject: [PATCH 7/9] KVM: x86: Raise #UD on Ring-3 VMCALL and skip #UD intercept on hidden AMD guests
+
+Executing VMCALL (0F 01 C1) at CPL > 0 on an AMD host triggers #UD and
+enters KVM's x86 instruction emulator via ud_interception(). Because
+group7_rm0[1] (VMCALL) used the Priv flag without PrivUD, the emulator
+injected #GP(0) at CPL > 0 before reaching em_hypercall().
+
+1. Add PrivUD alongside Priv on VMCALL (group7_rm0[1]) in emulate.c so
+   Ring-3 VMCALL raises #UD instead of #GP(0) whenever #UD emulation runs
+   (on both AMD and Intel hosts), leaving VMMCALL untouched.
+2. Export force_emulation_prefix for KVM internal use and clear UD_VECTOR
+   interception in svm_recalc_ud_intercept() when hypervisor presence is
+   hidden on a same-vendor AMD guest whose host natively supports MOVBE
+   and RDPID (and forced emulation prefix is disabled), allowing hardware
+   to deliver #UD natively with zero VM-Exit overhead.
+---
+diff --git a/arch/x86/kvm/emulate.c b/arch/x86/kvm/emulate.c
+--- a/arch/x86/kvm/emulate.c
++++ b/arch/x86/kvm/emulate.c
+@@ -3983,7 +3983,7 @@
+ 
+ static const struct opcode group7_rm0[] = {
+ 	N,
+-	I(SrcNone | Priv | EmulateOnUD,	em_hypercall),
++	I(SrcNone | Priv | PrivUD | EmulateOnUD, em_hypercall),
+ 	N, N, N, N, N, N,
+ };
+ 
+diff --git a/arch/x86/kvm/svm/svm.c b/arch/x86/kvm/svm/svm.c
+--- a/arch/x86/kvm/svm/svm.c
++++ b/arch/x86/kvm/svm/svm.c
+@@ -1206,6 +1206,31 @@
+ 	preempt_enable();
+ }
+ 
++static void svm_recalc_ud_intercept(struct kvm_vcpu *vcpu)
++{
++	struct vcpu_svm *svm = to_svm(vcpu);
++
++	if (sev_guest(vcpu->kvm)) {
++		clr_exception_intercept(svm, UD_VECTOR);
++		return;
++	}
++
++	/*
++	 * When hypervisor presence is hidden on a same-vendor AMD guest whose
++	 * host natively supports MOVBE and RDPID (and forced emulation prefix
++	 * is disabled), no #UD instruction emulation is needed.  Clearing the
++	 * #UD intercept lets hardware deliver #UD natively without a VM-Exit.
++	 */
++	if (!kvm_guest_has_hypervisor(vcpu) &&
++	    guest_cpuid_is_amd_compatible(vcpu) &&
++	    boot_cpu_has(X86_FEATURE_MOVBE) &&
++	    boot_cpu_has(X86_FEATURE_RDPID) &&
++	    !READ_ONCE(force_emulation_prefix))
++		clr_exception_intercept(svm, UD_VECTOR);
++	else
++		set_exception_intercept(svm, UD_VECTOR);
++}
++
+ /* Evaluate instruction intercepts that depend on guest CPUID features. */
+ static void svm_recalc_instruction_intercepts(struct kvm_vcpu *vcpu,
+ 					      struct vcpu_svm *svm)
+@@ -1230,6 +1255,7 @@
+ 	}
+ 
+ 	svm_recalc_gp_intercept(vcpu);
++	svm_recalc_ud_intercept(vcpu);
+ }
+ 
+ static inline void init_vmcb_after_set_cpuid(struct kvm_vcpu *vcpu)
+diff --git a/arch/x86/kvm/x86.c b/arch/x86/kvm/x86.c
+--- a/arch/x86/kvm/x86.c
++++ b/arch/x86/kvm/x86.c
+@@ -180,8 +180,9 @@
+  * enable forced emulation).
+  */
+ #define KVM_FEP_CLEAR_RFLAGS_RF	BIT(1)
+-static int __read_mostly force_emulation_prefix;
++int __read_mostly force_emulation_prefix;
+ module_param(force_emulation_prefix, int, 0644);
++EXPORT_SYMBOL_GPL(force_emulation_prefix);
+ 
+ int __read_mostly pi_inject_timer = -1;
+ module_param(pi_inject_timer, bint, 0644);
+diff --git a/arch/x86/kvm/x86.h b/arch/x86/kvm/x86.h
+--- a/arch/x86/kvm/x86.h
++++ b/arch/x86/kvm/x86.h
+@@ -385,6 +385,7 @@
+ extern unsigned int min_timer_period_us;
+ 
+ extern bool enable_vmware_backdoor;
++extern int force_emulation_prefix;
+ 
+ extern int pi_inject_timer;
+ 

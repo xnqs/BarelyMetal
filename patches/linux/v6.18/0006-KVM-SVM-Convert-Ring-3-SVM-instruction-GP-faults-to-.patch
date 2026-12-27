@@ -1,0 +1,150 @@
+Subject: [PATCH 6/9] KVM: SVM: Convert Ring-3 SVM instruction #GP faults to #UD when EFER.SVME=0
+
+AMD SVM hardware requires VMCB save.efer.SVME=1 for VMRUN even when the
+guest architectural EFER.SVME is clear. As a result, executing SVM
+instructions (VMRUN, VMLOAD, VMSAVE, STGI, CLGI, SKINIT, INVLPGA) at
+CPL > 0 triggers a hardware #GP(0) privilege check before SVM instruction
+intercepts run, whereas bare-metal AMD with EFER.SVME=0 raises #UD.
+
+Centralize GP_VECTOR interception in svm_recalc_gp_intercept() (called
+from svm_set_efer() and svm_recalc_instruction_intercepts()) so #GP is
+intercepted when hypervisor presence is hidden and guest EFER.SVME=0,
+while never intercepting #GP for SEV guests and leaving regular guests
+with CPUID.01H:ECX[31]=1 unaffected.
+
+Extend svm_get_decoded_instr_exit_code() to recognize STGI, CLGI, SKINIT,
+and INVLPGA alongside VMRUN/VMLOAD/VMSAVE, guard gp_interception()
+against #GP occurring during event vectoring (SVM_EXITINTINFO_VALID), and
+restrict the nested RAX page_address_valid() check to VMRUN/VMLOAD/VMSAVE.
+---
+diff --git a/arch/x86/kvm/svm/svm.c b/arch/x86/kvm/svm/svm.c
+--- a/arch/x86/kvm/svm/svm.c
++++ b/arch/x86/kvm/svm/svm.c
+@@ -204,6 +204,37 @@
+ #endif
+ }
+ 
++static void svm_recalc_gp_intercept(struct kvm_vcpu *vcpu)
++{
++	struct vcpu_svm *svm = to_svm(vcpu);
++	bool intercept;
++
++	/*
++	 * Never intercept #GP for SEV guests, as KVM cannot decrypt guest
++	 * memory to inspect the faulting instruction.
++	 */
++	if (sev_guest(vcpu->kvm)) {
++		clr_exception_intercept(svm, GP_VECTOR);
++		return;
++	}
++
++	/*
++	 * Intercept #GP when needed for VMware backdoor, for the nested SVM
++	 * #GP erratum (EFER.SVME=1), or when hypervisor presence is hidden and
++	 * guest EFER.SVME=0 so Ring-3 SVM instructions fault with #UD instead
++	 * of leaking hardware #GP(0) from VMCB's forced EFER.SVME=1.
++	 */
++	intercept = enable_vmware_backdoor ||
++		    ((vcpu->arch.efer & EFER_SVME) ?
++		     svm_gp_erratum_intercept :
++		     !kvm_guest_has_hypervisor(vcpu));
++
++	if (intercept)
++		set_exception_intercept(svm, GP_VECTOR);
++	else
++		clr_exception_intercept(svm, GP_VECTOR);
++}
++
+ int svm_set_efer(struct kvm_vcpu *vcpu, u64 efer)
+ {
+ 	struct vcpu_svm *svm = to_svm(vcpu);
+@@ -222,9 +253,6 @@
+ 		if (!(efer & EFER_SVME)) {
+ 			svm_leave_nested(vcpu);
+ 			svm_set_gif(svm, true);
+-			/* #GP intercept is still needed for vmware backdoor */
+-			if (!enable_vmware_backdoor)
+-				clr_exception_intercept(svm, GP_VECTOR);
+ 
+ 			/*
+ 			 * Free the nested guest state, unless we are in SMM.
+@@ -241,14 +269,9 @@
+ 				vcpu->arch.efer = old_efer;
+ 				return ret;
+ 			}
+-
+-			/*
+-			 * Never intercept #GP for SEV guests, KVM can't
+-			 * decrypt guest memory to workaround the erratum.
+-			 */
+-			if (svm_gp_erratum_intercept && !sev_guest(vcpu->kvm))
+-				set_exception_intercept(svm, GP_VECTOR);
+ 		}
++
++		svm_recalc_gp_intercept(vcpu);
+ 	}
+ 
+ 	svm->vmcb->save.efer = efer | EFER_SVME;
+@@ -1014,6 +1037,8 @@
+ 			svm->vmcb->control.virt_ext |= VIRTUAL_VMLOAD_VMSAVE_ENABLE_MASK;
+ 		}
+ 	}
++
++	svm_recalc_gp_intercept(vcpu);
+ }
+ 
+ static void svm_recalc_intercepts(struct kvm_vcpu *vcpu)
+@@ -2133,6 +2158,10 @@
+ 	SVM_INSTR_VMRUN,
+ 	SVM_INSTR_VMLOAD,
+ 	SVM_INSTR_VMSAVE,
++	SVM_INSTR_STGI,
++	SVM_INSTR_CLGI,
++	SVM_INSTR_SKINIT,
++	SVM_INSTR_INVLPGA,
+ };
+ 
+ /* Return NONE_SVM_INSTR if not SVM instrs, otherwise return decode result */
+@@ -2150,6 +2179,14 @@
+ 		return SVM_INSTR_VMLOAD;
+ 	case 0xdb: /* VMSAVE */
+ 		return SVM_INSTR_VMSAVE;
++	case 0xdc: /* STGI */
++		return SVM_INSTR_STGI;
++	case 0xdd: /* CLGI */
++		return SVM_INSTR_CLGI;
++	case 0xde: /* SKINIT */
++		return SVM_INSTR_SKINIT;
++	case 0xdf: /* INVLPGA */
++		return SVM_INSTR_INVLPGA;
+ 	default:
+ 		break;
+ 	}
+@@ -2200,6 +2237,10 @@
+ 	if (error_code)
+ 		goto reinject;
+ 
++	/* Do not inspect RIP if #GP occurred while vectoring another event. */
++	if (svm->vmcb->control.exit_int_info & SVM_EXITINTINFO_VALID)
++		goto reinject;
++
+ 	/* Decode the instruction for usage later */
+ 	if (x86_decode_emulated_instruction(vcpu, 0, NULL, 0) != EMULATION_OK)
+ 		goto reinject;
+@@ -2218,7 +2259,15 @@
+ 			return kvm_emulate_instruction(vcpu,
+ 				EMULTYPE_VMWARE_GP | EMULTYPE_NO_DECODE);
+ 	} else {
+-		/* All SVM instructions expect page aligned RAX */
++		if (!(vcpu->arch.efer & EFER_SVME)) {
++			kvm_queue_exception(vcpu, UD_VECTOR);
++			return 1;
++		}
++
++		if (opcode >= SVM_INSTR_STGI)
++			goto reinject;
++
++		/* VMRUN/VMLOAD/VMSAVE expect page aligned RAX */
+ 		if (svm->vmcb->save.rax & ~PAGE_MASK)
+ 			goto reinject;
+ 

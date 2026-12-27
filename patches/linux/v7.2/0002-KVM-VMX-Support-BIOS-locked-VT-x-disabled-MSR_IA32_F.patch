@@ -1,4 +1,4 @@
-Subject: [PATCH 2/5] KVM: VMX: Support BIOS-locked VT-x disabled MSR_IA32_FEAT_CTL emulation
+Subject: [PATCH 2/9] KVM: VMX: Support BIOS-locked VT-x disabled MSR_IA32_FEAT_CTL emulation
 
 Add kvm_intel module parameter `vmx_feat_ctl_locked` (default 0) so
 Intel hosts can choose between:

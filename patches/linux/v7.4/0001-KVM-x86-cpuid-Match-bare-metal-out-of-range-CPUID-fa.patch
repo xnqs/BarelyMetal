@@ -1,8 +1,4 @@
-From 2e690f500627f5e0be3550a6b222ff748a2708c4 Mon Sep 17 00:00:00 2001
-From: xnqs <mick34323@gmail.com>
-Date: Sun, 20 Dec 2026 20:32:48 +0200
-Subject: [PATCH 1/5] KVM: x86: cpuid: Match bare-metal out-of-range CPUID
- fallback when hidden
+Subject: [PATCH 1/9] KVM: x86: cpuid: Match bare-metal out-of-range CPUID fallback when hidden
 
 When the guest hypervisor present bit (CPUID.01H:ECX[31]) is hidden
 (-hypervisor), physical CPUs have no hypervisor leaf range at
@@ -19,15 +15,10 @@ hypervisor class lookup in get_out_of_range_cpuid_entry() so:
 Internal exact_only lookups and guests with CPUID.01H:ECX[31] set
 remain unaffected.
 ---
- arch/x86/kvm/cpuid.c | 10 ++++++++--
- arch/x86/kvm/cpuid.h |  7 +++++++
- 2 files changed, 15 insertions(+), 2 deletions(-)
-
 diff --git a/arch/x86/kvm/cpuid.c b/arch/x86/kvm/cpuid.c
-index e267454b6c3d..7429fc18019c 100644
 --- a/arch/x86/kvm/cpuid.c
 +++ b/arch/x86/kvm/cpuid.c
-@@ -2083,7 +2083,8 @@ get_out_of_range_cpuid_entry(struct kvm_vcpu *vcpu, u32 *fn_ptr, u32 index)
+@@ -2077,7 +2077,8 @@
  		return NULL;
  
  	if (function >= 0x40000000 && function <= 0x4fffffff)
@@ -37,7 +28,7 @@ index e267454b6c3d..7429fc18019c 100644
  	else if (function >= 0xc0000000)
  		class = kvm_find_cpuid_entry(vcpu, 0xc0000000);
  	else
-@@ -2118,7 +2119,12 @@ bool kvm_cpuid(struct kvm_vcpu *vcpu, u32 *eax, u32 *ebx,
+@@ -2112,7 +2113,12 @@
  	if (vcpu->arch.cpuid_dynamic_bits_dirty)
  		kvm_update_cpuid_runtime(vcpu);
  
@@ -52,10 +43,9 @@ index e267454b6c3d..7429fc18019c 100644
  
  	if (!entry && !exact_only) {
 diff --git a/arch/x86/kvm/cpuid.h b/arch/x86/kvm/cpuid.h
-index 46bfe8699e67..e74c9a36223e 100644
 --- a/arch/x86/kvm/cpuid.h
 +++ b/arch/x86/kvm/cpuid.h
-@@ -144,6 +144,13 @@ static inline bool guest_cpuid_is_intel_compatible(struct kvm_vcpu *vcpu)
+@@ -144,6 +144,13 @@
  	return !guest_cpuid_is_amd_compatible(vcpu);
  }
  
@@ -69,6 +59,3 @@ index 46bfe8699e67..e74c9a36223e 100644
  static inline int guest_cpuid_family(struct kvm_vcpu *vcpu)
  {
  	struct kvm_cpuid_entry2 *best;
--- 
-2.56.0
-

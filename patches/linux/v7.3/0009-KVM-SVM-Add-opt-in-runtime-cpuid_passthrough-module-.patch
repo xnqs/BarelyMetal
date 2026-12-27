@@ -1,0 +1,122 @@
+Subject: [PATCH 9/9] KVM: SVM: Add opt-in runtime cpuid_passthrough module parameter
+
+Add a runtime-writable kvm_amd module parameter 'cpuid_passthrough'
+(default false, 0644) that clears INTERCEPT_CPUID in vmcb01 for hidden,
+non-SEV, non-nested L1 guests in long mode when CPUID faulting is not
+active.
+
+Unlike Intel VMX, AMD SVM allows clearing INTERCEPT_CPUID so CPUID
+executes natively on physical silicon with zero VM-Exit overhead once a
+1:1 pinned guest has finished booting.
+
+1. Cache cpuid_passthrough_eligible (!kvm_guest_has_hypervisor &&
+   !is_sev_guest) in struct vcpu_svm inside
+   svm_recalc_instruction_intercepts() where IRQs are enabled, avoiding
+   CPUID table lookups inside the IRQ-disabled svm_vcpu_run() path.
+2. Sync INTERCEPT_CPUID in svm_sync_cpuid_passthrough() (called from
+   both svm_recalc_instruction_intercepts() and svm_vcpu_run()) using
+   only IRQ-safe state (READ_ONCE(cpuid_passthrough), cached eligibility,
+   !is_guest_mode, !cpuid_fault_enabled, is_long_mode), and reset
+   cpuid_passthrough_active in init_vmcb().
+3. Unconditionally enforce INTERCEPT_CPUID on vmcb02 in
+   nested_vmcb02_recalc_intercepts() so L1 passthrough never leaks into
+   nested L2 guests.
+---
+diff --git a/arch/x86/kvm/svm/nested.c b/arch/x86/kvm/svm/nested.c
+--- a/arch/x86/kvm/svm/nested.c
++++ b/arch/x86/kvm/svm/nested.c
+@@ -171,6 +171,9 @@
+ 
+ 	for (i = 0; i < MAX_INTERCEPT; i++)
+ 		vmcb02->control.intercepts[i] |= vmcb12_ctrl->intercepts[i];
++
++	/* Never allow L1 CPUID passthrough to leak into nested L2 guests. */
++	vmcb_set_intercept(&vmcb02->control, INTERCEPT_CPUID);
+ 
+ 	/* If SMI is not intercepted, ignore guest SMI intercept as well  */
+ 	if (!intercept_smi)
+diff --git a/arch/x86/kvm/svm/svm.c b/arch/x86/kvm/svm/svm.c
+--- a/arch/x86/kvm/svm/svm.c
++++ b/arch/x86/kvm/svm/svm.c
+@@ -186,6 +186,9 @@
+ static bool __ro_after_init rdpru = true;
+ module_param(rdpru, bool, 0444);
+ 
++static bool __read_mostly cpuid_passthrough;
++module_param(cpuid_passthrough, bool, 0644);
++
+ module_param(enable_mediated_pmu, bool, 0444);
+ 
+ static bool __ro_after_init svm_gp_erratum_intercept = true;
+@@ -1087,6 +1090,31 @@
+ 		set_exception_intercept(svm, UD_VECTOR);
+ }
+ 
++static inline bool svm_want_cpuid_passthrough(struct kvm_vcpu *vcpu)
++{
++	struct vcpu_svm *svm = to_svm(vcpu);
++
++	return READ_ONCE(cpuid_passthrough) &&
++	       svm->cpuid_passthrough_eligible &&
++	       !is_guest_mode(vcpu) &&
++	       !cpuid_fault_enabled(vcpu) &&
++	       is_long_mode(vcpu);
++}
++
++static inline void svm_sync_cpuid_passthrough(struct kvm_vcpu *vcpu)
++{
++	struct vcpu_svm *svm = to_svm(vcpu);
++	bool want = svm_want_cpuid_passthrough(vcpu);
++
++	if (unlikely(want != svm->cpuid_passthrough_active)) {
++		svm->cpuid_passthrough_active = want;
++		if (want)
++			svm_clr_intercept(svm, INTERCEPT_CPUID);
++		else
++			svm_set_intercept(svm, INTERCEPT_CPUID);
++	}
++}
++
+ /* Evaluate instruction intercepts that depend on guest CPUID features. */
+ static void svm_recalc_instruction_intercepts(struct kvm_vcpu *vcpu)
+ {
+@@ -1168,6 +1196,10 @@
+ 	svm_recalc_gp_intercept(vcpu);
+ 	svm_recalc_ud_intercept(vcpu);
+ 
++	svm->cpuid_passthrough_eligible = !kvm_guest_has_hypervisor(vcpu) &&
++					  !is_sev_guest(vcpu);
++	svm_sync_cpuid_passthrough(vcpu);
++
+ 	if (kvm_need_rdpmc_intercept(vcpu))
+ 		svm_set_intercept(svm, INTERCEPT_RDPMC);
+ 	else
+@@ -1220,6 +1252,7 @@
+ 	svm_set_intercept(svm, INTERCEPT_SELECTIVE_CR0);
+ 	svm_set_intercept(svm, INTERCEPT_RDPMC);
+ 	svm_set_intercept(svm, INTERCEPT_CPUID);
++	svm->cpuid_passthrough_active = false;
+ 	svm_set_intercept(svm, INTERCEPT_INVD);
+ 	svm_set_intercept(svm, INTERCEPT_INVLPG);
+ 	svm_set_intercept(svm, INTERCEPT_INVLPGA);
+@@ -4637,6 +4670,8 @@
+ 
+ 	svm_hv_update_vp_id(svm->vmcb, vcpu);
+ 
++	svm_sync_cpuid_passthrough(vcpu);
++
+ 	/*
+ 	 * Run with all-zero DR6 unless the guest can write DR6 freely, so that
+ 	 * KVM can get the exact cause of a #DB.  Note, loading guest DR6 from
+diff --git a/arch/x86/kvm/svm/svm.h b/arch/x86/kvm/svm/svm.h
+--- a/arch/x86/kvm/svm/svm.h
++++ b/arch/x86/kvm/svm/svm.h
+@@ -365,6 +365,8 @@
+ 	bool avic_irq_window;
+ 	bool x2avic_msrs_intercepted;
+ 	bool lbr_msrs_intercepted;
++	bool cpuid_passthrough_eligible;
++	bool cpuid_passthrough_active;
+ 
+ 	/* Guest GIF value, used when vGIF is not enabled */
+ 	bool guest_gif;

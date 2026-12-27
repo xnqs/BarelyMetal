@@ -1,8 +1,4 @@
-From 35a59180f0e04a220ff608733c08c5b1de585f88 Mon Sep 17 00:00:00 2001
-From: xnqs <mick34323@gmail.com>
-Date: Sun, 20 Dec 2026 20:32:49 +0200
-Subject: [PATCH 5/5] KVM: x86: Inject #UD on disabled hypercalls and fix VMX
- MOV-SS #DB
+Subject: [PATCH 5/9] KVM: x86: Inject #UD on disabled hypercalls and fix VMX MOV-SS #DB
 
 1. In kvm_emulate_hypercall(), inject #UD instead of returning
    -KVM_ENOSYS (-1000) in RAX whenever the hypervisor present bit is
@@ -17,15 +13,10 @@ Subject: [PATCH 5/5] KVM: x86: Inject #UD on disabled hypercalls and fix VMX
    and clear GUEST_PENDING_DBG_EXCEPTIONS to prevent delivering a
    spurious duplicate #DB on VM-Entry.
 ---
- arch/x86/kvm/vmx/vmx.c | 27 ++++++++++++++++++++++-----
- arch/x86/kvm/x86.c     | 20 +++++++++++++++++---
- 2 files changed, 39 insertions(+), 8 deletions(-)
-
 diff --git a/arch/x86/kvm/vmx/vmx.c b/arch/x86/kvm/vmx/vmx.c
-index d38992fb7ea4..d259508e8e6c 100644
 --- a/arch/x86/kvm/vmx/vmx.c
 +++ b/arch/x86/kvm/vmx/vmx.c
-@@ -1955,11 +1955,28 @@ void vmx_inject_exception(struct kvm_vcpu *vcpu)
+@@ -1955,11 +1955,28 @@
  	 * vmcs.VM_ENTRY_INTR_INFO_FIELD and so doesn't realize that yes, there
  	 * is indeed a #DB pending/imminent.
  	 */
@@ -60,10 +51,9 @@ index d38992fb7ea4..d259508e8e6c 100644
  	kvm_deliver_exception_payload(vcpu, ex);
  
 diff --git a/arch/x86/kvm/x86.c b/arch/x86/kvm/x86.c
-index 4a0fb906e6b6..393c2937689e 100644
 --- a/arch/x86/kvm/x86.c
 +++ b/arch/x86/kvm/x86.c
-@@ -7514,12 +7514,22 @@ EXPORT_SYMBOL_FOR_KVM_INTERNAL(____kvm_emulate_hypercall);
+@@ -7514,11 +7514,21 @@
  
  int kvm_emulate_hypercall(struct kvm_vcpu *vcpu)
  {
@@ -77,25 +67,25 @@ index 4a0fb906e6b6..393c2937689e 100644
  
  	if (kvm_hv_hypercall_enabled(vcpu))
  		return kvm_hv_hypercall(vcpu);
- 
++
 +	if (!vcpu->arch.pv_cpuid.features) {
 +		kvm_queue_exception(vcpu, UD_VECTOR);
 +		return 1;
 +	}
-+
+ 
  	return __kvm_emulate_hypercall(vcpu, kvm_x86_call(get_cpl)(vcpu),
  				       complete_hypercall_exit);
- }
-@@ -7532,10 +7542,14 @@ static int emulator_fix_hypercall(struct x86_emulate_ctxt *ctxt)
+@@ -7532,10 +7542,14 @@
  	unsigned long rip = kvm_rip_read(vcpu);
  
  	/*
 -	 * If the quirk is disabled, synthesize a #UD and let the guest pick up
 -	 * the pieces.
+-	 */
+-	if (!kvm_check_has_quirk(vcpu->kvm, KVM_X86_QUIRK_FIX_HYPERCALL_INSN)) {
 +	 * If the quirk is disabled or hypervisor/paravirt is hidden, synthesize
 +	 * a #UD without patching guest memory.
- 	 */
--	if (!kvm_check_has_quirk(vcpu->kvm, KVM_X86_QUIRK_FIX_HYPERCALL_INSN)) {
++	 */
 +	if (!kvm_check_has_quirk(vcpu->kvm, KVM_X86_QUIRK_FIX_HYPERCALL_INSN) ||
 +	    !kvm_guest_has_hypervisor(vcpu) ||
 +	    (!vcpu->arch.pv_cpuid.features &&
@@ -104,6 +94,3 @@ index 4a0fb906e6b6..393c2937689e 100644
  		ctxt->exception.error_code_valid = false;
  		ctxt->exception.vector = UD_VECTOR;
  		ctxt->have_exception = true;
--- 
-2.56.0
-

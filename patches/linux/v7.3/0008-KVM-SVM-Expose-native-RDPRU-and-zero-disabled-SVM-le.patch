@@ -1,0 +1,91 @@
+Subject: [PATCH 8/9] KVM: SVM: Expose native RDPRU and zero disabled SVM leaf 0x8000000A
+
+Physical AMD Zen 2/3/4/5 processors advertise X86_FEATURE_RDPRU in
+CPUID 0x80000008:EBX[4] along with RdpruMaxInput in EDX[23:16] and
+execute RDPRU natively at Ring 3. Stock KVM intercepts RDPRU
+unconditionally and hides the capability from userspace.
+
+1. Register X86_FEATURE_RDPRU as a vendor feature in CPUID_8000_0008_EBX
+   and advertise it in svm_set_cpu_caps() when host-supported, gated on a
+   new kvm_amd module parameter 'rdpru' (default 1).
+2. Preserve CPUID 0x80000008:EDX[23:16] (RdpruMaxInput) in
+   __do_cpuid_func() when X86_FEATURE_RDPRU is supported, and toggle
+   INTERCEPT_RDPRU per-vCPU in svm_recalc_instruction_intercepts() based
+   on guest CPUID so RDPRU executes natively when exposed and traps with
+   #UD when disabled.
+3. Explicitly treat leaf 0x8000000A as absent in kvm_cpuid() when the
+   guest does not advertise X86_FEATURE_SVM, preventing stale SVM
+   revision/NASID entries from leaking to guests with SVM disabled.
+---
+diff --git a/arch/x86/kvm/cpuid.c b/arch/x86/kvm/cpuid.c
+--- a/arch/x86/kvm/cpuid.c
++++ b/arch/x86/kvm/cpuid.c
+@@ -1162,6 +1162,7 @@
+ 	kvm_cpu_cap_init(CPUID_8000_0008_EBX,
+ 		F(CLZERO),
+ 		F(XSAVEERPTR),
++		VENDOR_F(RDPRU),
+ 		F(WBNOINVD),
+ 		F(AMD_IBPB),
+ 		F(AMD_IBRS),
+@@ -1829,7 +1830,10 @@
+ 
+ 		entry->eax = phys_as | (virt_as << 8) | (g_phys_as << 16);
+ 		entry->ecx &= ~(GENMASK(31, 16) | GENMASK(11, 8));
+-		entry->edx = 0;
++		if (kvm_cpu_cap_has(X86_FEATURE_RDPRU))
++			entry->edx &= GENMASK(23, 16);
++		else
++			entry->edx = 0;
+ 		cpuid_entry_override(entry, CPUID_8000_0008_EBX);
+ 		break;
+ 	}
+@@ -2112,8 +2116,10 @@
+ 		kvm_update_cpuid_runtime(vcpu);
+ 
+ 	if (!exact_only &&
+-	    function >= 0x40000000 && function <= 0x4fffffff &&
+-	    !kvm_guest_has_hypervisor(vcpu))
++	    ((function >= 0x40000000 && function <= 0x4fffffff &&
++	      !kvm_guest_has_hypervisor(vcpu)) ||
++	     (function == 0x8000000a &&
++	      !guest_cpu_cap_has(vcpu, X86_FEATURE_SVM))))
+ 		entry = NULL;
+ 	else
+ 		entry = kvm_find_cpuid_entry_index(vcpu, function, index);
+diff --git a/arch/x86/kvm/svm/svm.c b/arch/x86/kvm/svm/svm.c
+--- a/arch/x86/kvm/svm/svm.c
++++ b/arch/x86/kvm/svm/svm.c
+@@ -183,6 +183,9 @@
+ bool __ro_after_init vnmi = true;
+ module_param(vnmi, bool, 0444);
+ 
++static bool __ro_after_init rdpru = true;
++module_param(rdpru, bool, 0444);
++
+ module_param(enable_mediated_pmu, bool, 0444);
+ 
+ static bool __ro_after_init svm_gp_erratum_intercept = true;
+@@ -1106,6 +1109,13 @@
+ 			svm_clr_intercept(svm, INTERCEPT_RDTSCP);
+ 		else
+ 			svm_set_intercept(svm, INTERCEPT_RDTSCP);
++	}
++
++	if (kvm_cpu_cap_has(X86_FEATURE_RDPRU)) {
++		if (guest_cpu_cap_has(vcpu, X86_FEATURE_RDPRU))
++			svm_clr_intercept(svm, INTERCEPT_RDPRU);
++		else
++			svm_set_intercept(svm, INTERCEPT_RDPRU);
+ 	}
+ 
+ 	/*
+@@ -5671,6 +5681,8 @@
+ 		kvm_caps.has_bus_lock_exit = true;
+ 
+ 	/* CPUID 0x80000008 */
++	if (rdpru)
++		kvm_cpu_cap_check_and_set(X86_FEATURE_RDPRU);
+ 	if (boot_cpu_has(X86_FEATURE_LS_CFG_SSBD) ||
+ 	    boot_cpu_has(X86_FEATURE_AMD_SSBD))
+ 		kvm_cpu_cap_set(X86_FEATURE_VIRT_SSBD);

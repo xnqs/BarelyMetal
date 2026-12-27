@@ -1,0 +1,166 @@
+Subject: [PATCH 6/9] KVM: SVM: Convert Ring-3 SVM instruction #GP faults to #UD when EFER.SVME=0
+
+AMD SVM hardware requires VMCB save.efer.SVME=1 for VMRUN even when the
+guest architectural EFER.SVME is clear. As a result, executing SVM
+instructions (VMRUN, VMLOAD, VMSAVE, STGI, CLGI, SKINIT, INVLPGA) at
+CPL > 0 triggers a hardware #GP(0) privilege check before SVM instruction
+intercepts run, whereas bare-metal AMD with EFER.SVME=0 raises #UD.
+
+Centralize GP_VECTOR interception in svm_recalc_gp_intercept() (called
+from svm_set_efer() and svm_recalc_instruction_intercepts()) so #GP is
+intercepted when hypervisor presence is hidden and guest EFER.SVME=0,
+while never intercepting #GP for SEV guests and leaving regular guests
+with CPUID.01H:ECX[31]=1 unaffected.
+
+Extend svm_get_decoded_instr_exit_code() to recognize STGI, CLGI, SKINIT,
+and INVLPGA alongside VMRUN/VMLOAD/VMSAVE, guard gp_interception()
+against #GP occurring during event vectoring (SVM_EXITINTINFO_VALID), and
+restrict the nested RAX page_address_valid() check to VMRUN/VMLOAD/VMSAVE.
+---
+diff --git a/arch/x86/kvm/svm/svm.c b/arch/x86/kvm/svm/svm.c
+--- a/arch/x86/kvm/svm/svm.c
++++ b/arch/x86/kvm/svm/svm.c
+@@ -216,6 +216,37 @@
+ #endif
+ }
+ 
++static void svm_recalc_gp_intercept(struct kvm_vcpu *vcpu)
++{
++	struct vcpu_svm *svm = to_svm(vcpu);
++	bool intercept;
++
++	/*
++	 * Never intercept #GP for SEV guests, as KVM cannot decrypt guest
++	 * memory to inspect the faulting instruction.
++	 */
++	if (is_sev_guest(vcpu)) {
++		clr_exception_intercept(svm, GP_VECTOR);
++		return;
++	}
++
++	/*
++	 * Intercept #GP when needed for VMware backdoor, for the nested SVM
++	 * #GP erratum (EFER.SVME=1), or when hypervisor presence is hidden and
++	 * guest EFER.SVME=0 so Ring-3 SVM instructions fault with #UD instead
++	 * of leaking hardware #GP(0) from VMCB's forced EFER.SVME=1.
++	 */
++	intercept = enable_vmware_backdoor ||
++		    ((vcpu->arch.efer & EFER_SVME) ?
++		     svm_gp_erratum_intercept :
++		     !kvm_guest_has_hypervisor(vcpu));
++
++	if (intercept)
++		set_exception_intercept(svm, GP_VECTOR);
++	else
++		clr_exception_intercept(svm, GP_VECTOR);
++}
++
+ int svm_set_efer(struct kvm_vcpu *vcpu, u64 efer)
+ {
+ 	struct vcpu_svm *svm = to_svm(vcpu);
+@@ -246,9 +277,6 @@
+ 				kvm_make_request(KVM_REQ_TRIPLE_FAULT, vcpu);
+ 
+ 			svm_leave_nested(vcpu);
+-			/* #GP intercept is still needed for vmware backdoor */
+-			if (!enable_vmware_backdoor)
+-				clr_exception_intercept(svm, GP_VECTOR);
+ 
+ 			/*
+ 			 * Free the nested guest state, unless we are in SMM.
+@@ -265,15 +293,9 @@
+ 				vcpu->arch.efer = old_efer;
+ 				return ret;
+ 			}
+-
+-			/*
+-			 * Never intercept #GP for SEV guests, KVM can't
+-			 * decrypt guest memory to workaround the erratum.
+-			 */
+-			if (svm_gp_erratum_intercept && !is_sev_guest(vcpu))
+-				set_exception_intercept(svm, GP_VECTOR);
+ 		}
+ 
++		svm_recalc_gp_intercept(vcpu);
+ 		svm_pmu_handle_nested_transition(svm);
+ 		kvm_make_request(KVM_REQ_RECALC_INTERCEPTS, vcpu);
+ 	}
+@@ -1128,6 +1150,8 @@
+ 				kvm_make_request(KVM_REQ_EVENT, &svm->vcpu);
+ 		}
+ 	}
++
++	svm_recalc_gp_intercept(vcpu);
+ 
+ 	if (kvm_need_rdpmc_intercept(vcpu))
+ 		svm_set_intercept(svm, INTERCEPT_RDPMC);
+@@ -2357,7 +2381,9 @@
+ 	if (ctxt->b != 0x1 || ctxt->opcode_len != 2)
+ 		return 0;
+ 
+-	BUILD_BUG_ON(!SVM_EXIT_VMRUN || !SVM_EXIT_VMLOAD || !SVM_EXIT_VMSAVE);
++	BUILD_BUG_ON(!SVM_EXIT_VMRUN || !SVM_EXIT_VMLOAD || !SVM_EXIT_VMSAVE ||
++		     !SVM_EXIT_STGI || !SVM_EXIT_CLGI || !SVM_EXIT_SKINIT ||
++		     !SVM_EXIT_INVLPGA);
+ 
+ 	switch (ctxt->modrm) {
+ 	case 0xd8: /* VMRUN */
+@@ -2366,6 +2392,14 @@
+ 		return SVM_EXIT_VMLOAD;
+ 	case 0xdb: /* VMSAVE */
+ 		return SVM_EXIT_VMSAVE;
++	case 0xdc: /* STGI */
++		return SVM_EXIT_STGI;
++	case 0xdd: /* CLGI */
++		return SVM_EXIT_CLGI;
++	case 0xde: /* SKINIT */
++		return SVM_EXIT_SKINIT;
++	case 0xdf: /* INVLPGA */
++		return SVM_EXIT_INVLPGA;
+ 	default:
+ 		break;
+ 	}
+@@ -2374,12 +2408,14 @@
+ }
+ 
+ /*
+- * #GP handling code. Note that #GP can be triggered under the following two
+- * cases:
++ * #GP handling code. Note that #GP can be triggered under the following cases:
+  *   1) SVM VM-related instructions (VMRUN/VMSAVE/VMLOAD) that trigger #GP on
+  *      some AMD CPUs when EAX of these instructions are in the reserved memory
+  *      regions (e.g. SMM memory on host).
+- *   2) VMware backdoor
++ *   2) SVM instructions (VMRUN/VMLOAD/VMSAVE/STGI/CLGI/SKINIT/INVLPGA)
++ *      executed at CPL > 0 while guest EFER.SVME=0 (hardware forces SVME=1 in
++ *      the VMCB and raises #GP(0) instead of #UD).
++ *   3) VMware backdoor
+  */
+ static int gp_interception(struct kvm_vcpu *vcpu)
+ {
+@@ -2387,8 +2423,12 @@
+ 	u32 error_code = svm->vmcb->control.exit_info_1;
+ 	u64 svm_exit_code;
+ 
+-	/* Both #GP cases have zero error_code */
++	/* Handled #GP cases all have zero error_code */
+ 	if (error_code)
++		goto reinject;
++
++	/* Do not inspect RIP if #GP occurred while vectoring another event. */
++	if (svm->vmcb->control.exit_int_info & SVM_EXITINTINFO_VALID)
+ 		goto reinject;
+ 
+ 	/* Decode the instruction for usage later */
+@@ -2404,7 +2444,10 @@
+ 		if (nested_svm_check_permissions(vcpu))
+ 			return 1;
+ 
+-		if (!page_address_valid(vcpu, kvm_rax_read(vcpu)))
++		if ((svm_exit_code == SVM_EXIT_VMRUN ||
++		     svm_exit_code == SVM_EXIT_VMLOAD ||
++		     svm_exit_code == SVM_EXIT_VMSAVE) &&
++		    !page_address_valid(vcpu, kvm_rax_read(vcpu)))
+ 			goto reinject;
+ 
+ 		/*

@@ -1,10 +1,10 @@
-Subject: [PATCH 3/5] KVM: x86: Compensate unconditional VM-exit TSC overhead with slewing
+Subject: [PATCH 3/9] KVM: x86: Compensate unconditional VM-exit TSC overhead with slewing
 
 Compensate VM-exit timing overhead for unconditional exits (CPUID,
 RDMSR, XSETBV, INVD) on both Intel VMX and AMD SVM by measuring host
-rdtsc() across exit handling and subtracting (elapsed + hw_overhead -
-fake_native_cost) directly from the vCPU's hardware TSC_OFFSET while
-keeping l1_tsc_offset/tsc_offset synchronized.
+rdtsc_ordered() directly across vcpu_enter_exit and subtracting
+(elapsed + hw_overhead - fake_native_cost) from the vCPU's hardware
+TSC_OFFSET while keeping l1_tsc_offset/tsc_offset synchronized.
 
 Track cumulative subtracted cycles per vCPU in vcpu->arch.tsc_slew_debt
 and gradually slew TSC_OFFSET forward back toward real time during
@@ -52,7 +52,7 @@ diff --git a/arch/x86/kvm/svm/svm.c b/arch/x86/kvm/svm/svm.c
  
 +static inline bool svm_exit_needs_tsc_comp(struct vcpu_svm *svm)
 +{
-+	if (!tsc_compensate)
++	if (!READ_ONCE(tsc_compensate))
 +		return false;
 +
 +	switch (svm->vmcb->control.exit_code) {
@@ -70,23 +70,17 @@ diff --git a/arch/x86/kvm/svm/svm.c b/arch/x86/kvm/svm/svm.c
  static __no_kcsan fastpath_t svm_vcpu_run(struct kvm_vcpu *vcpu)
  {
  	struct vcpu_svm *svm = to_svm(vcpu);
-@@ -4177,6 +4200,13 @@
+@@ -4186,7 +4209,17 @@
+ 	if (!static_cpu_has(X86_FEATURE_V_SPEC_CTRL))
+ 		x86_spec_ctrl_set_guest(svm->virt_spec_ctrl);
  
- 	kvm_wait_lapic_expire(vcpu);
- 
-+	if ((tsc_compensate || vcpu->arch.tsc_slew_debt) &&
-+	    kvm_tsc_comp_apply(vcpu, tsc_exit_hw_overhead)) {
++	if ((READ_ONCE(tsc_compensate) || vcpu->arch.tsc_slew_debt) &&
++	    kvm_tsc_comp_apply(vcpu, READ_ONCE(tsc_exit_hw_overhead))) {
 +		svm->vmcb01.ptr->control.tsc_offset = vcpu->arch.l1_tsc_offset;
 +		svm->vmcb->control.tsc_offset = vcpu->arch.tsc_offset;
 +		vmcb_mark_dirty(svm->vmcb, VMCB_INTERCEPTS);
 +	}
 +
- 	/*
- 	 * If this vCPU has touched SPEC_CTRL, restore the guest's value if
- 	 * it's non-zero. Since vmentry is serialising on affected CPUs, there
-@@ -4187,6 +4217,9 @@
- 		x86_spec_ctrl_set_guest(svm->virt_spec_ctrl);
- 
  	svm_vcpu_enter_exit(vcpu, spec_ctrl_intercepted);
 +
 +	kvm_tsc_comp_record_exit(vcpu,
@@ -116,7 +110,7 @@ diff --git a/arch/x86/kvm/vmx/vmx.c b/arch/x86/kvm/vmx/vmx.c
  
 +static inline bool vmx_exit_needs_tsc_comp(struct kvm_vcpu *vcpu)
 +{
-+	if (!tsc_compensate)
++	if (!READ_ONCE(tsc_compensate))
 +		return false;
 +
 +	switch (to_vmx(vcpu)->exit_reason.basic) {
@@ -137,8 +131,8 @@ diff --git a/arch/x86/kvm/vmx/vmx.c b/arch/x86/kvm/vmx/vmx.c
  
  	kvm_wait_lapic_expire(vcpu);
  
-+	if ((tsc_compensate || vcpu->arch.tsc_slew_debt) &&
-+	    kvm_tsc_comp_apply(vcpu, tsc_exit_hw_overhead))
++	if ((READ_ONCE(tsc_compensate) || vcpu->arch.tsc_slew_debt) &&
++	    kvm_tsc_comp_apply(vcpu, READ_ONCE(tsc_exit_hw_overhead)))
 +		vmcs_write64(TSC_OFFSET, vcpu->arch.tsc_offset);
 +
  	/* The actual VMENTER/EXIT is in the .noinstr.text section. */
@@ -202,7 +196,7 @@ diff --git a/arch/x86/kvm/x86.h b/arch/x86/kvm/x86.h
 +					    bool should_comp)
 +{
 +	if (should_comp && !is_guest_mode(vcpu)) {
-+		vcpu->arch.tsc_exit_start = rdtsc();
++		vcpu->arch.tsc_exit_start = rdtsc_ordered();
 +		vcpu->arch.tsc_comp_pending = true;
 +	} else {
 +		vcpu->arch.tsc_comp_pending = false;
@@ -218,7 +212,7 @@ diff --git a/arch/x86/kvm/x86.h b/arch/x86/kvm/x86.h
 +		return false;
 +	}
 +
-+	now = rdtsc();
++	now = rdtsc_ordered();
 +
 +	if (vcpu->arch.tsc_comp_pending) {
 +		u64 elapsed = (now > vcpu->arch.tsc_exit_start) ?
@@ -227,7 +221,6 @@ diff --git a/arch/x86/kvm/x86.h b/arch/x86/kvm/x86.h
 +		u64 total_cost = elapsed + hw_overhead;
 +
 +		vcpu->arch.tsc_comp_pending = false;
-+		vcpu->arch.tsc_last_comp_tsc = now;
 +
 +		if (total_cost > fake_cost) {
 +			u64 sub = min_t(u64, total_cost - fake_cost, 500000ULL);
@@ -248,6 +241,7 @@ diff --git a/arch/x86/kvm/x86.h b/arch/x86/kvm/x86.h
 +				vcpu->arch.l1_tsc_offset -= sub;
 +				vcpu->arch.tsc_offset -= sub;
 +				vcpu->arch.tsc_slew_debt += sub;
++				vcpu->arch.tsc_last_comp_tsc = now;
 +				return true;
 +			}
 +		}

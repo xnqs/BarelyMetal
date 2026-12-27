@@ -1,4 +1,4 @@
-Subject: [PATCH 4/5] KVM: x86: msrs: Block paravirt MSRs when hidden and emulate telemetry MSRs
+Subject: [PATCH 4/9] KVM: x86: msrs: Block paravirt MSRs when hidden and emulate telemetry MSRs
 
 When CPUID.01H:ECX[31] (hypervisor present bit) is hidden from the
 guest, unconditionally reject guest RDMSR/WRMSR accesses to KVM

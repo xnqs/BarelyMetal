@@ -1,4 +1,4 @@
-Subject: [PATCH 5/5] KVM: x86: Inject #UD on disabled hypercalls and fix VMX MOV-SS #DB
+Subject: [PATCH 5/9] KVM: x86: Inject #UD on disabled hypercalls and fix VMX MOV-SS #DB
 
 1. In kvm_emulate_hypercall(), inject #UD instead of returning
    -KVM_ENOSYS (-1000) in RAX whenever the hypervisor present bit is

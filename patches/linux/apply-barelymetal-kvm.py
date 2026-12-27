@@ -1056,7 +1056,7 @@ def apply_patch_6(env: KernelEnv, files: Dict[str, str]) -> None:
 
     svm = regex_replace_once(
         svm,
-        r"(int svm_set_efer\(struct kvm_vcpu \*vcpu, u64 efer\).*?)\n\n\t\t\t/\*\n\t\t\t \* Never intercept #GP for SEV guests,[^\n]*\n\t\t\t \* decrypt guest memory to workaround the erratum\.\n\t\t\t \*/\n\t\t\tif \(svm_gp_erratum_intercept && ![^\n]+\)\n\t\t\t\tset_exception_intercept\(svm, GP_VECTOR\);\n\t\t\}\n\n",
+        r"(int svm_set_efer\(struct kvm_vcpu \*vcpu, u64 efer\).*?)\n\n\t\t\t/\*\n\t\t\t \* Never intercept #GP for SEV guests,[^\n]*\n\t\t\t \* decrypt guest memory to workaround the erratum\.\n\t\t\t \*/\n\t\t\tif \(svm_gp_erratum_intercept && ![^\n]+\)\n\t\t\t\tset_exception_intercept\(svm, GP_VECTOR\);\n\t\t\}\n(\n?)",
         lambda m: m.group(1) + "\n\t\t}\n\n\t\tsvm_recalc_gp_intercept(vcpu);\n",
         "svm.c svm_set_efer call svm_recalc_gp_intercept",
         flags=re.S,
@@ -1072,7 +1072,7 @@ def apply_patch_6(env: KernelEnv, files: Dict[str, str]) -> None:
     else:
         svm = regex_replace_once(
             svm,
-            r"(static void svm_recalc_instruction_intercepts\(struct kvm_vcpu \*vcpu\)\n\{.*?\n)(\})",
+            r"(static void svm_recalc_instruction_intercepts\([^)]+\)\n\{.*?\n)(\})",
             lambda m: m.group(1) + "\n\tsvm_recalc_gp_intercept(vcpu);\n" + m.group(2),
             "svm.c svm_recalc_instruction_intercepts append svm_recalc_gp_intercept",
             flags=re.S,
@@ -1173,6 +1173,36 @@ def apply_patch_6(env: KernelEnv, files: Dict[str, str]) -> None:
             "svm.c gp_interception restrict page_address_valid",
         )
     else:
+        svm = replace_once(
+            svm,
+            "\tSVM_INSTR_VMLOAD,\n"
+            "\tSVM_INSTR_VMSAVE,\n"
+            "};",
+            "\tSVM_INSTR_VMLOAD,\n"
+            "\tSVM_INSTR_VMSAVE,\n"
+            "\tSVM_INSTR_STGI,\n"
+            "\tSVM_INSTR_CLGI,\n"
+            "\tSVM_INSTR_SKINIT,\n"
+            "\tSVM_INSTR_INVLPGA,\n"
+            "};",
+            "svm.c legacy svm_instr enum extend",
+        )
+        svm = replace_once(
+            svm,
+            "\tcase 0xdb: /* VMSAVE */\n"
+            "\t\treturn SVM_INSTR_VMSAVE;\n",
+            "\tcase 0xdb: /* VMSAVE */\n"
+            "\t\treturn SVM_INSTR_VMSAVE;\n"
+            "\tcase 0xdc: /* STGI */\n"
+            "\t\treturn SVM_INSTR_STGI;\n"
+            "\tcase 0xdd: /* CLGI */\n"
+            "\t\treturn SVM_INSTR_CLGI;\n"
+            "\tcase 0xde: /* SKINIT */\n"
+            "\t\treturn SVM_INSTR_SKINIT;\n"
+            "\tcase 0xdf: /* INVLPGA */\n"
+            "\t\treturn SVM_INSTR_INVLPGA;\n",
+            "svm.c legacy svm_instr_opcode extend",
+        )
         svm = regex_replace_once(
             svm,
             r"(static int gp_interception\(struct kvm_vcpu \*vcpu\).*?\tif \(error_code\)\n\t\tgoto reinject;\n)",
@@ -1185,27 +1215,31 @@ def apply_patch_6(env: KernelEnv, files: Dict[str, str]) -> None:
             "svm.c legacy gp_interception vectoring guard",
             flags=re.S,
         )
-        svm = regex_replace_once(
+        svm = replace_once(
             svm,
-            r"(\t/\* All SVM instructions are 0F 01 \[D8-DF\] \*/|\tif \(ctxt->b == 0x1 && ctxt->opcode_len == 2\))",
-            lambda m: m.group(1),
-            "svm.c legacy gp_interception sanity check",
-        )
-        svm = regex_replace_once(
-            svm,
-            r"(case 0xdb: /\* VMSAVE \*/\n\t\t\t[^\n]+\n)",
-            lambda m: (
-                m.group(1)
-                + "\t\tcase 0xdc: /* STGI */\n"
-                "\t\t\treturn svm_invoke_exit_handler(vcpu, SVM_EXIT_STGI);\n"
-                "\t\tcase 0xdd: /* CLGI */\n"
-                "\t\t\treturn svm_invoke_exit_handler(vcpu, SVM_EXIT_CLGI);\n"
-                "\t\tcase 0xde: /* SKINIT */\n"
-                "\t\t\treturn svm_invoke_exit_handler(vcpu, SVM_EXIT_SKINIT);\n"
-                "\t\tcase 0xdf: /* INVLPGA */\n"
-                "\t\t\treturn svm_invoke_exit_handler(vcpu, SVM_EXIT_INVLPGA);\n"
-            ),
-            "svm.c legacy gp_interception extend SVM opcodes",
+            "\t} else {\n"
+            "\t\t/* All SVM instructions expect page aligned RAX */\n"
+            "\t\tif (svm->vmcb->save.rax & ~PAGE_MASK)\n"
+            "\t\t\tgoto reinject;\n"
+            "\n"
+            "\t\treturn emulate_svm_instr(vcpu, opcode);\n"
+            "\t}",
+            "\t} else {\n"
+            "\t\tif (!(vcpu->arch.efer & EFER_SVME)) {\n"
+            "\t\t\tkvm_queue_exception(vcpu, UD_VECTOR);\n"
+            "\t\t\treturn 1;\n"
+            "\t\t}\n"
+            "\n"
+            "\t\tif (opcode >= SVM_INSTR_STGI)\n"
+            "\t\t\tgoto reinject;\n"
+            "\n"
+            "\t\t/* VMRUN/VMLOAD/VMSAVE expect page aligned RAX */\n"
+            "\t\tif (svm->vmcb->save.rax & ~PAGE_MASK)\n"
+            "\t\t\tgoto reinject;\n"
+            "\n"
+            "\t\treturn emulate_svm_instr(vcpu, opcode);\n"
+            "\t}",
+            "svm.c legacy gp_interception EFER.SVME=0 #UD conversion",
         )
 
     files[svm_rel] = svm
@@ -1341,7 +1375,7 @@ def apply_patch_7(env: KernelEnv, files: Dict[str, str]) -> None:
         else:
             svm = regex_replace_once(
                 svm,
-                r"(static void svm_recalc_instruction_intercepts\(struct kvm_vcpu \*vcpu\)\n\{.*?\n)(\})",
+                r"(static void svm_recalc_instruction_intercepts\([^)]+\)\n\{.*?\n)(\})",
                 lambda m: m.group(1) + "\tsvm_recalc_ud_intercept(vcpu);\n" + m.group(2),
                 "svm.c append svm_recalc_ud_intercept",
                 flags=re.S,
@@ -1445,10 +1479,17 @@ def apply_patch_8(env: KernelEnv, files: Dict[str, str]) -> None:
                 "module_param(pml, bool, 0444);" + rdpru_param,
                 "svm.c rdpru module_param after pml",
             )
+        elif "module_param(vnmi," in svm:
+            svm = regex_replace_once(
+                svm,
+                r"(module_param\(vnmi, (?:bool|int), [^)]+\);)",
+                lambda m: m.group(1) + rdpru_param,
+                "svm.c rdpru module_param after vnmi",
+            )
         else:
             svm = regex_replace_once(
                 svm,
-                r"(module_param\((?:vnmi|vgif), (?:bool|int), [^)]+\);)",
+                r"(module_param\(vgif, (?:bool|int), [^)]+\);)",
                 lambda m: m.group(1) + rdpru_param,
                 "svm.c rdpru module_param fallback",
             )
@@ -1533,10 +1574,17 @@ def apply_patch_9(env: KernelEnv, files: Dict[str, str]) -> None:
                 "module_param(pml, bool, 0444);" + param_block,
                 "svm.c cpuid_passthrough param after pml",
             )
+        elif "module_param(vnmi," in svm:
+            svm = regex_replace_once(
+                svm,
+                r"(module_param\(vnmi, (?:bool|int), [^)]+\);)",
+                lambda m: m.group(1) + param_block,
+                "svm.c cpuid_passthrough param after vnmi",
+            )
         else:
             svm = regex_replace_once(
                 svm,
-                r"(module_param\((?:vnmi|vgif), (?:bool|int), [^)]+\);)",
+                r"(module_param\(vgif, (?:bool|int), [^)]+\);)",
                 lambda m: m.group(1) + param_block,
                 "svm.c cpuid_passthrough param fallback",
             )
@@ -1610,7 +1658,7 @@ def apply_patch_9(env: KernelEnv, files: Dict[str, str]) -> None:
         else:
             svm = regex_replace_once(
                 svm,
-                r"(static void svm_recalc_instruction_intercepts\(struct kvm_vcpu \*vcpu\)\n\{.*?\n)(\})",
+                r"(static void svm_recalc_instruction_intercepts\([^)]+\)\n\{.*?\n)(\})",
                 lambda m: m.group(1) + "\n" + recalc_block + m.group(2),
                 "svm.c svm_recalc_instruction_intercepts append cpuid_passthrough",
                 flags=re.S,
@@ -1646,16 +1694,28 @@ def apply_patch_9(env: KernelEnv, files: Dict[str, str]) -> None:
     nested_rel = "arch/x86/kvm/svm/nested.c"
     nested = files[nested_rel]
     if "Never allow L1 CPUID passthrough" not in nested:
-        nested = regex_replace_once(
-            nested,
-            r"(\tfor \(i = 0; i < MAX_INTERCEPT; i\+\+\)\n\t\tvmcb02->control\.intercepts\[i\] \|= [^\n]+;\n)",
-            lambda m: (
-                m.group(1)
-                + "\n\t/* Never allow L1 CPUID passthrough to leak into nested L2 guests. */\n"
-                "\tvmcb_set_intercept(&vmcb02->control, INTERCEPT_CPUID);\n"
-            ),
-            "nested.c nested_vmcb02_recalc_intercepts force INTERCEPT_CPUID",
-        )
+        if "vmcb02->control.intercepts[i] |=" in nested:
+            nested = regex_replace_once(
+                nested,
+                r"(\tfor \(i = 0; i < MAX_INTERCEPT; i\+\+\)\n\t\tvmcb02->control\.intercepts\[i\] \|= [^\n]+;\n)",
+                lambda m: (
+                    m.group(1)
+                    + "\n\t/* Never allow L1 CPUID passthrough to leak into nested L2 guests. */\n"
+                    "\tvmcb_set_intercept(&vmcb02->control, INTERCEPT_CPUID);\n"
+                ),
+                "nested.c nested_vmcb02_recalc_intercepts force INTERCEPT_CPUID",
+            )
+        else:
+            nested = regex_replace_once(
+                nested,
+                r"(\tfor \(i = 0; i < MAX_INTERCEPT; i\+\+\)\n\t\tc->intercepts\[i\] \|= g->intercepts\[i\];\n)",
+                lambda m: (
+                    m.group(1)
+                    + "\n\t/* Never allow L1 CPUID passthrough to leak into nested L2 guests. */\n"
+                    "\tvmcb_set_intercept(c, INTERCEPT_CPUID);\n"
+                ),
+                "nested.c legacy recalc_intercepts force INTERCEPT_CPUID",
+            )
         files[nested_rel] = nested
 
 

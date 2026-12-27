@@ -3,3 +3,7 @@
 0003-KVM-x86-Compensate-unconditional-VM-exit-TSC-overhea.patch
 0004-KVM-x86-msrs-Block-paravirt-MSRs-when-hidden-and-emu.patch
 0005-KVM-x86-Inject-UD-on-disabled-hypercalls-and-fix-MOV.patch
+0006-KVM-SVM-Convert-Ring-3-SVM-instruction-GP-faults-to-.patch
+0007-KVM-x86-Raise-UD-on-Ring-3-VMCALL-and-skip-UD-interc.patch
+0008-KVM-SVM-Expose-native-RDPRU-and-zero-disabled-SVM-le.patch
+0009-KVM-SVM-Add-opt-in-runtime-cpuid_passthrough-module-.patch

@@ -1,4 +1,4 @@
-Subject: [PATCH 1/5] KVM: x86: cpuid: Match bare-metal out-of-range CPUID fallback when hidden
+Subject: [PATCH 1/9] KVM: x86: cpuid: Match bare-metal out-of-range CPUID fallback when hidden
 
 When the guest hypervisor present bit (CPUID.01H:ECX[31]) is hidden
 (-hypervisor), physical CPUs have no hypervisor leaf range at
