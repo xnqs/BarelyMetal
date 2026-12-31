@@ -107,6 +107,14 @@
     - Run **VMAware** (`vmaware --all`), **Al-Khaser**, and **Pafish** inside the guest while `BarelyMetalView` is actively streaming at `1080p@120` → confirm **0 regressions** (0/84 VMAware verified!).
     - Confirm via Process Hacker / TCPView / Device Manager: zero network sockets opened by guest producer, zero `1AF4` PCI devices, zero extra kernel drivers, Secure Boot + HVCI enabled.
 
+- [x] **Early-boot Windows Service & Secure Desktop capture ([`guest/src/service.hpp`](file:///home/robert/gitrepos/xnqs/BarelyMetalView/guest/src/service.hpp), [`guest/src/service.cpp`](file:///home/robert/gitrepos/xnqs/BarelyMetalView/guest/src/service.cpp), [`guest/src/dxgi_capture.cpp`](file:///home/robert/gitrepos/xnqs/BarelyMetalView/guest/src/dxgi_capture.cpp), [`guest/src/mem_ring.hpp`](file:///home/robert/gitrepos/xnqs/BarelyMetalView/guest/src/mem_ring.hpp))**
+  - **Action:**
+    - Added `--install-service`, `--uninstall-service`, `--service`, `--worker`, and `--service-name` (`BMVDisplaySvc`, `LocalSystem`, `SERVICE_AUTO_START`, restart-on-failure recovery).
+    - Session 0 service duplicates its `LocalSystem` token into `WTSGetActiveConsoleSessionId()` and supervises `bmv-guest.exe --worker` across `SERVICE_CONTROL_SESSIONCHANGE` (Logon / Fast User Switching / Logoff) with a cross-session `Global\` graceful-stop event.
+    - Attached both DXGI capture thread and 1000 Hz cursor thread to `OpenInputDesktop(MAXIMUM_ALLOWED)` + `SetThreadDesktop()` (with `UOI_NAME` idle desktop-switch detection) so **User Selection / Logon**, **Lock Screen**, **`Ctrl+Alt+Del`**, and **UAC Secure Desktop** are captured transparently.
+    - Added `MemRing::matches()` to reuse the pinned 2 MiB `MEM_LARGE_PAGES` ring across desktop switches when resolution is unchanged (zero host re-scan, zero black flash).
+    - Cross-compiled cleanly with zero warnings and verified zero new DLL imports via `objdump -p`.
+
 ---
 
 ## P4 — Phase 2 & Future Extensions (Deferred Until PoC Verified)

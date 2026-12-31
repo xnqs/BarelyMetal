@@ -46,8 +46,9 @@ BarelyMetalView/
 │       ├── com_ptr.hpp             # Lightweight RAII ComPtr (MinGW + MSVC compatible)
 │       ├── main.cpp                # Headless producer lifecycle + clean header zeroing on exit
 │       ├── mem_ring.hpp/.cpp       # 2 MiB MEM_LARGE_PAGES allocator + automatic 4 KiB fallback
-│       ├── dxgi_capture.hpp/.cpp   # IDXGIOutputDuplication, odd/even cursor seqlock, 1000 Hz GetCursorPos thread
+│       ├── dxgi_capture.hpp/.cpp   # IDXGIOutputDuplication, OpenInputDesktop/SetThreadDesktop, 1000 Hz cursor thread
 │       ├── nv12_convert.hpp/.cpp   # Vendor-agnostic D3D11 compute shader BGRA -> NV12 + staging readback
+│       ├── service.hpp/.cpp        # LocalSystem Session 0 -> Console Session worker (Logon/Lock/Ctrl+Alt+Del/UAC)
 │       └── encoders/               # [Phase 2] Single-page 2 MiB HW encode (D3D12 Video / NVENC / AMF)
 └── host/                           # Linux C++20 viewer (Wayland + X11)
     ├── CMakeLists.txt
@@ -131,6 +132,11 @@ Add shared `memfd` backing to your domain XML (no `ivshmem` and no 1 GiB static 
 ```
 
 - **Permissions note:** To let `bmv-host` open `/proc/<qemu-pid>/fd/<memfd>` as your desktop user without `root`, either run QEMU as your desktop user in `/etc/libvirt/qemu.conf` (`user = "<your-user>"`) or use an explicit `memory-backend-file` in `/dev/shm` / `/dev/hugepages` with group read permission (`chmod 640`) and pass `--file <path>`.
-- **Windows guest:** Grant **Lock pages in memory** (`SeLockMemoryPrivilege`) to your Windows account via `secpol.msc`, sign out/in once, and run `bmv-guest.exe` (`--format nv12` or `--format bgra`).
-- **Linux host:** Run `./build-host-release/host/bmv-host --vm <domain> --pin-core <housekeeping-cpu>`.
+- **Windows guest (Recommended — Early-Boot Service):** Copy `bmv-guest.exe` to `C:\Program Files\BarelyMetalView\bmv-guest.exe` and run once from an Administrator PowerShell:
+  ```powershell
+  & "C:\Program Files\BarelyMetalView\bmv-guest.exe" --install-service --format nv12
+  ```
+  Installs & starts `BMVDisplaySvc` (`LocalSystem`, `SERVICE_AUTO_START`), capturing **User Selection / Logon**, **Lock Screen**, **`Ctrl+Alt+Del`**, and **UAC** via `OpenInputDesktop()`/`SetThreadDesktop()` while reusing the same `MemRing` across desktop switches (preserving boot-time 2 MiB `MEM_LARGE_PAGES`). Remove anytime with `--uninstall-service`.
+- **Windows guest (Interactive):** Run `bmv-guest.exe --format nv12` (or `--format bgra`) directly with zero privileges required (automatic `2 MiB → 4 KiB` fallback).
+- **Linux host:** Run `./build-host-release/host/bmv-host --vm <domain> --pin-core <housekeeping-cpu>` (add `--borderless` or press `Shift+F11` on X11 if needed).
 
