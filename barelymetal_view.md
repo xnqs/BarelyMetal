@@ -1,0 +1,136 @@
+# BarelyMetalView — Stealth Out-of-Band Display Transport (`xnqs/BarelyMetalView`)
+
+**BarelyMetalView** is a zero-`ivshmem`, zero-socket, zero-kernel-driver display viewer for the BarelyMetal KVM/QEMU stack. It delivers sub-millisecond frames and an independent hardware cursor plane from a VFIO Windows guest to a Linux host (Wayland & X11) by having the host read a lock-free ring buffer directly out of QEMU's shared guest RAM backing (`PROT_READ` only).
+
+> [!NOTE]
+> **Status:** **Phase 1 PoC live-verified on Windows 11 VFIO (`0/84` VMAware)** — P0 protocol + `ASan`/`UBSan` tests passing, P1 Windows `bmv-guest.exe` cross-compiled standalone (zero network/MinGW DLL imports, `PerMonitorV2` DPI manifest, 1000 Hz `GetCursorPos` thread, automatic `2 MiB → 4 KiB` fallback), P2 Linux `bmv-host` SDL3/OpenGL 3.3 Core (double-buffered PBOs, 1-frame-in-flight `GLsync` fence, zero-flash 4 KiB page-migration rescan, `--borderless` / `Shift+F11`). See [`plans/view_todo.md`](./plans/view_todo.md).
+> **Target Repository:** [`xnqs/BarelyMetalView`](https://github.com/xnqs/BarelyMetalView) (`/home/robert/gitrepos/xnqs/BarelyMetalView`)
+
+---
+
+## 1. Design Goals & Anti-Detection Profile
+
+| Property | BarelyMetalView | Stock Looking Glass (`ivshmem` + SPICE) |
+| :--- | :--- | :--- |
+| **Virtual PCI Devices** | **None** (zero `1AF4:1110`) | Red Hat `1AF4:1110` (`ivshmem-plain`) |
+| **Windows Kernel Drivers** | **None** (Secure Boot + HVCI + DSE ON) | `virtio-win` `ivshmem.sys` |
+| **Network Sockets / Channels** | **None** (zero UDP/TCP/SPICE/`vioserial`) | SPICE channel / clipboard / input |
+| **Host Writes to Guest RAM** | **Never** (`PROT_READ` MMU-enforced) | Shared read/write memory |
+| **Static Magic Strings in RAM** | **None** (random per-boot nonce + 192-bit `mix64` invariant) | Static `LGMP` / IVSHMEM header signatures |
+| **VM-Exits / Hypercalls** | **None** (adaptive vblank-aligned host polling on housekeeping core) | Optional interrupts / SPICE I/O |
+| **GPU Vendor Support** | **NVIDIA, AMD, Intel** (Phase 1 Raw BGRA/NV12; Phase 2 D3D12 Video / NVENC / AMF) | DXGI (all vendors) |
+| **Input Strategy** | Paired with QEMU **`evdev` (`input-linux`)** → spoofed USB HID / PS/2 | SPICE input (`spice-vdagent`) |
+
+---
+
+## 2. Repository Structure (`xnqs/BarelyMetalView`)
+
+A single repository keeps the binary wire protocol as a single source of truth while allowing Host (Linux) and Guest (Windows) targets to build independently:
+
+```text
+BarelyMetalView/
+├── CMakeLists.txt
+├── cmake/
+│   └── mingw-w64-x86_64.cmake      # Optional Linux -> Windows cross-compile toolchain
+├── protocol/
+│   ├── include/bmv/
+│   │   ├── protocol.h              # Shared C11/C++20 ABI structs, enums, static_asserts, mix64 invariant
+│   │   └── seqlock.hpp             # Lock-free acquire/release & bounded snapshot-then-validate helpers
+│   └── tests/
+│       └── test_protocol.cpp       # Layout, ABI, ring scatter-gather, and seqlock tests (ASan/UBSan)
+├── guest/                          # Windows 10/11 C++20 producer
+│   ├── CMakeLists.txt
+│   └── src/
+│       ├── bmv_guest.manifest      # asInvoker + PerMonitorV2 DPI awareness
+│       ├── bmv_guest.rc            # Embedded VS_VERSION_INFO + manifest resource
+│       ├── com_ptr.hpp             # Lightweight RAII ComPtr (MinGW + MSVC compatible)
+│       ├── main.cpp                # Headless producer lifecycle + clean header zeroing on exit
+│       ├── mem_ring.hpp/.cpp       # 2 MiB MEM_LARGE_PAGES allocator + automatic 4 KiB fallback
+│       ├── dxgi_capture.hpp/.cpp   # IDXGIOutputDuplication, odd/even cursor seqlock, 1000 Hz GetCursorPos thread
+│       ├── nv12_convert.hpp/.cpp   # Vendor-agnostic D3D11 compute shader BGRA -> NV12 + staging readback
+│       └── encoders/               # [Phase 2] Single-page 2 MiB HW encode (D3D12 Video / NVENC / AMF)
+└── host/                           # Linux C++20 viewer (Wayland + X11)
+    ├── CMakeLists.txt
+    ├── src/
+    │   ├── gl_loader.hpp           # Minimal OpenGL 3.3 Core proc loader via SDL_GL_GetProcAddress
+    │   ├── main.cpp                # CLI (--vm/--pid/--file, --fullscreen/--borderless, --pin-core) + swap coalescing
+    │   ├── ram_scanner.hpp/.cpp    # PROT_READ mmap of QEMU memfd/file + 2 MiB / 4 KiB invariant scan
+    │   ├── frame_reader.hpp/.cpp   # Seqlock frame + odd/even cursor reader + adaptive polling
+    │   └── renderer.hpp/.cpp       # SDL3 + OpenGL 3.3 Core (PBOs, GLsync fence, BGRA/NV12 + XOR cursor)
+    └── tests/
+        └── test_host_pipeline.cpp  # End-to-end 2 MiB & 4 KiB scattered + migration + cursor seqlock tests
+```
+
+---
+
+## 3. Memory Architecture & Wire Protocol (`v1`)
+
+### A. Guest Memory Backing (No 1 GiB HugePages & No `SeLockMemoryPrivilege` Required)
+- **Host side:** Works with standard **4 KiB `memfd`** (`<memoryBacking><source type="memfd"/><access mode="shared"/></memoryBacking>`), **2 MiB**, or **1 GiB** `hugetlbfs` backing files. Host maps the backing file **`PROT_READ`** only.
+- **Guest side (`--pages auto|2m|4k`, default `auto`):**
+  - **2 MiB mode (`MEM_LARGE_PAGES`):** Tried first when `SeLockMemoryPrivilege` is granted and Windows has contiguous 2 MiB free runs (`< 1 ms` host scan).
+  - **Automatic 4 KiB fallback (fragmentation-proof & zero-privilege):** If Windows physical RAM is fragmented (`ERROR_NO_SYSTEM_RESOURCES` / `1450`) or `SeLockMemoryPrivilege` isn't granted, `bmv-guest` seamlessly falls back to standard 4 KiB `VirtualAlloc` + best-effort `VirtualLock` (`64 B` header + `4,032 B` payload per 4 KiB page; cursor slots in chunks `1..132`, frame ring in `133..N-1`). The host runs Pass 1 at 2 MiB stride (`< 1 ms`) and automatically falls back to Pass 2 at 4 KiB stride (`~40 ms` one-time scan with a 2-word pre-filter), validating every touched 4 KiB page's `session_id` & `chunk_index` on read to auto-heal if Windows ever migrates a page.
+
+### B. Zero-Static-Signature Chunk Discovery
+Every 2 MiB chunk begins with a 64-byte `bmv_chunk_header_t`:
+- `nonce`: per-session random 64-bit value (`BCryptGenRandom`) salted per `chunk_index`.
+- `sig1 = mix64(nonce ^ K1)`, `sig2 = mix64(sig1 ^ K2)`, `sig3 = mix64(sig2 ^ K3)` — a 192-bit mathematical invariant ($2^{-192}$ false-positive rate) with **zero static strings** in guest RAM.
+- Host scans the backing file in **2 MiB steps** (8,192 checks for 16 GiB RAM → `< 1 ms`) to map `chunks[0 .. total_chunks - 1]`.
+
+### C. Chunk 0 (Control + Cursor Plane + Phase 2 Encode Ring)
+- `0x0000` (`64 B`): `bmv_chunk_header_t` (`role = CONTROL`)
+- `0x0040` (`4032 B`): `bmv_control_block_t`
+  - Cache-line-aligned atomic `frame_seq` and independent atomic `cursor_seq`
+  - Active mode metadata (`width`, `height`, `refresh_mhz`, `format`, `slot_count`, `slot_bytes`)
+  - 4 × `bmv_slot_desc_t` (`seq`, `width`, `height`, `stride_y`, `stride_uv`, `payload_bytes`, `timestamp_qpc`, `dirty_rect_count`, `dirty_rects[16]`, `format`, `flags`)
+  - `bmv_cursor_state_t` (`x`, `y`, `visible`, `shape_seq`, `shape_type`, `shape_w`, `shape_h`, `shape_pitch`, `hot_x`, `hot_y`, `shape_bytes`)
+  - `ext_reserved[256]`: zeroed extension block reserved for optional future audio ring (deferred past PoC)
+- `0x1000` (`512 KiB`): Double-buffered cursor shape slots (`2 × 256 KiB`, supporting `COLOR`, `MONOCHROME` AND/XOR, and `MASKED_COLOR` XOR cursors)
+- `0x81000` (`~1.5 MiB`): Reserved for **Phase 2** single-page hardware-encoded bitstream slots (`total_chunks == 1`)
+
+### D. Data Chunks `1 .. N-1` (Phase 1 Raw BGRA / NV12)
+- Each data chunk reserves `4096 B` for alignment + header (`BMV_CHUNK_DATA_OFFSET = 0x1000`), leaving `2,093,056 B` of 4 KiB-aligned payload space per chunk.
+- **Target `1080p@120` footprints (quad-buffered, 4 slots):**
+  - **Raw NV12 (`3.11 MB/frame`, `373 MB/s`):** 6 data chunks + 1 control chunk = **7 × 2 MiB (14 MiB)**
+  - **Raw BGRA (`8.29 MB/frame`, `995 MB/s`):** 16 data chunks + 1 control chunk = **17 × 2 MiB (34 MiB)**
+
+---
+
+## 4. C++20 Memory-Safety Guardrails
+
+1. **MMU-enforced `PROT_READ` on host:** A host viewer bug physically cannot mutate guest RAM.
+2. **Copy-then-validate TOCTOU defense:** All metadata (`width`, `height`, `stride`, `payload_bytes`, `chunk_idx`, `cursor_*`, `dirty_rect_count`) is copied once into local stack variables and bounds-checked against hard compile-time limits (`MAX_WIDTH = 7680`, `MAX_HEIGHT = 4320`, `MAX_CURSOR_BYTES = 262144`, `slot_bytes`) before any offset calculation or `memcpy`.
+3. **Seqlock wrap verification:** Host reads `s1 = atomic_load_acquire(frame_seq)`, copies slot bytes into a host staging buffer, then verifies `s2 = atomic_load_acquire(frame_seq)` satisfies `(s2 - s1) < (slot_count - 1)` before uploading to the GPU (discarding/retrying on overlap).
+4. **RAII & Sanitizers:** Zero raw owning pointers, zero per-frame heap allocations, `std::span` everywhere, strict warnings (`-Wall -Wextra -Wpedantic -Wconversion -Werror`), and `ASan` + `UBSan` on protocol/host test suites.
+
+---
+
+## 5. Phased Roadmap
+
+- **Phase 1 (PoC — Universal GPU Raw Transport, `1080p@120` + Cursor):**
+  - Shared `protocol.h` + unit tests (`ASan`/`UBSan`)
+  - Windows Guest DXGI Desktop Duplication producer (`RAW_BGRA` + D3D11 compute `RAW_NV12`) + independent hardware cursor plane
+  - Linux Host `PROT_READ` scanner + SDL3 (Wayland & X11) + OpenGL 3.3 Core renderer with NV12 shader & hardware cursor compositing (`COLOR`, `MONOCHROME`, `MASKED_COLOR`)
+  - End-to-end latency, CPU jitter, and VMAware / stealth verification
+- **Phase 2 (Single-Page 2 MiB Hardware Encode):**
+  - Add `H264_ANNEXB` / `HEVC_ANNEXB` encoder backend (**D3D12 Video Encode** for unified NVIDIA/AMD/Intel, or dynamic **NVENC + AMF**) writing into Chunk 0's `~1.5 MiB` ring (`total_chunks == 1`) + host VA-API/NVDEC decode
+- **Phase 3 (Optional Post-PoC Evaluation):**
+  - Evaluate whether to keep audio on QEMU `ich9-intel-hda` → PipeWire/PulseAudio or enable an optional WASAPI loopback PCM ring via `ext_reserved`
+
+---
+
+## 6. Quick Libvirt / QEMU Shared Memory Setup
+
+Add shared `memfd` backing to your domain XML (no `ivshmem` and no 1 GiB static hugepages required):
+
+```xml
+<memoryBacking>
+  <source type="memfd"/>
+  <access mode="shared"/>
+</memoryBacking>
+```
+
+- **Permissions note:** To let `bmv-host` open `/proc/<qemu-pid>/fd/<memfd>` as your desktop user without `root`, either run QEMU as your desktop user in `/etc/libvirt/qemu.conf` (`user = "<your-user>"`) or use an explicit `memory-backend-file` in `/dev/shm` / `/dev/hugepages` with group read permission (`chmod 640`) and pass `--file <path>`.
+- **Windows guest:** Grant **Lock pages in memory** (`SeLockMemoryPrivilege`) to your Windows account via `secpol.msc`, sign out/in once, and run `bmv-guest.exe` (`--format nv12` or `--format bgra`).
+- **Linux host:** Run `./build-host-release/host/bmv-host --vm <domain> --pin-core <housekeeping-cpu>`.
+

@@ -88,7 +88,7 @@
 - [x] **PCIe Root Port Link Speed & Width**: Changed built-in defaults on `pcie-root-port`, `pcie-upstream-port`, and `pcie-downstream-port` from PCIe 6.0 x32 (`speed=64,width=32`) to realistic PCIe Gen 4 x16 (`speed=16,width=16`).
 - [x] **Evaluate Q35 Host Bridge (`00:00.0` `8086:29C0`) on AMD Hosts**: Confirmed **not** flagged by VMAware (`0/84` achieved on AMD Ryzen 5 6600H once `HDAUDIO\VEN_1AF4` and Windows ghost devices were removed), keeping OVMF's `INTEL_Q35_MCH_DEVICE_ID` (`0x29C0`) intact without risking boot breakage.
 - [ ] **VFIO GPU Passthrough**: Bind physical GPU + audio (`multifunction=on`, dumped VBIOS if needed), remove emulated VGA/QXL/virtio-gpu. *(Laptop/Mobile NVIDIA GPUs hitting Error Code 43 under `-hypervisor`: inject [`ssdt-battery.dsl`](./ssdt-battery.dsl) — see [TROUBLESHOOTING.md](./TROUBLESHOOTING.md#2-nvidia-laptop--mobile-gpu-error-code-43-when-hiding-hyper-v--hypervisor).)*
-- [ ] **Monitor EDID & Audio Endpoint**: Connect real monitor or HDMI/DP EDID dummy plug; avoid Looking Glass `ivshmem` (`1af4:1110`).
+- [ ] **Monitor EDID & Audio Endpoint**: Connect real monitor or HDMI/DP EDID dummy plug; avoid Looking Glass `ivshmem` (`1af4:1110`). *(For headless single-screen viewing with zero `ivshmem`/SPICE/sockets, see [`BarelyMetalView`](./barelymetal_view.md) & [`plans/view_todo.md`](./plans/view_todo.md).)*
 
 ---
 

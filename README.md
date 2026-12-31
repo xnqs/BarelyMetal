@@ -6,11 +6,12 @@
   <img src="logopack/barelymetal-full.png" alt="BarelyMetal Logo" width=512px>
 </div>
 
-**BarelyMetal** is the central progress tracker and hardening checklist for a KVM/QEMU bare-metal virtualization & anti-detection stack (**verified `0/84` in VMAware 2.8+ — `"Running on bare metal"`**, with Secure Boot, TPM 2.0, SMM, and VFIO GPU passthrough) split across three upstream forks:
+**BarelyMetal** is the central progress tracker and hardening checklist for a KVM/QEMU bare-metal virtualization & anti-detection stack (**verified `0/84` in VMAware 2.8+ — `"Running on bare metal"`**, with Secure Boot, TPM 2.0, SMM, and VFIO GPU passthrough) split across three upstream forks and a companion stealth display viewer:
 
 1. **[QEMU](https://github.com/xnqs/qemu)** — Emulated hardware identity, Intel+AMD auto-matched PCI/HPET/SMBIOS defaults, clean DSDT/MADT/FADT/PIT (`PNP0100`), `fw_cfg`, storage/USB/HDA/PCI sanitization, and `RDPRU`/CPUID passthrough.
 2. **[EDK2 / OVMF](https://github.com/xnqs/edk2)** *(+ optional SeaBIOS)* — UEFI firmware matching patched `fw_cfg` signatures + `ExitBootServices` lock, AMI/OEM strings, `BGRT` boot logo, hardened TCG 2.0 PCR 0 Measured Boot logs, Secure Boot, SMM, and TPM 2.0.
 3. **[Linux Kernel (`kvm.ko`)](https://github.com/xnqs/BarelyMetalLinux)** — 9 `arch/x86/kvm/` patches for CPUID fallback, `TSC_OFFSET` VM-exit timing compensation & slewing, MSR handling/telemetry, `#UD`/`#DB` & AMD SVM `#GP`→`#UD` emulation, native `RDPRU`, and opt-in AMD runtime `cpuid_passthrough`.
+4. **[BarelyMetalView](https://github.com/xnqs/BarelyMetalView)** *(Phase 1 live-verified — `0/84` VMAware)* — Zero-`ivshmem`, zero-socket, zero-kernel-driver out-of-band display viewer (`2 MiB`/`4 KiB` guest-RAM ring buffer read `PROT_READ` from QEMU `memfd` + 1000 Hz hardware cursor plane, Wayland & X11).
 
 ---
 
@@ -21,6 +22,7 @@
 | **QEMU Fork** | [`xnqs/qemu`](https://github.com/xnqs/qemu) | Master checklist, hardware profile, CPUID leaves, ACPI/SMBIOS, PCI, NVMe/IDE/SCSI, USB/PS2 | [kvm_antidetection_checklist.md](./kvm_antidetection_checklist.md) |
 | **EDK2 / OVMF Fork** | [`xnqs/edk2`](https://github.com/xnqs/edk2) | Custom UEFI firmware (`QemuFwCfgLib`, OEM strings, `LogoDxe`/`BGRT`, Secure Boot & TPM 2.0) | [ovmf_seabios_hardening.md](./ovmf_seabios_hardening.md) |
 | **Linux Kernel Fork** | [`xnqs/BarelyMetalLinux`](https://github.com/xnqs/BarelyMetalLinux) | `arch/x86/kvm/` patches (`cpuid.c`, `vmx.c`/`svm.c`, `msrs.c`/`x86.c`) and host OS configuration | [linux_kvm_hardening.md](./linux_kvm_hardening.md) · [patches/linux/](./patches/linux/) |
+| **BarelyMetalView** | [`xnqs/BarelyMetalView`](https://github.com/xnqs/BarelyMetalView) | Zero-`ivshmem` guest-RAM ring-buffer display viewer (`protocol/`, `guest/`, `host/` — BGRA/NV12 + HW cursor, Wayland/X11) | [barelymetal_view.md](./barelymetal_view.md) · [plans/view_todo.md](./plans/view_todo.md) |
 
 ---
 
