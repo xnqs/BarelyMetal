@@ -122,12 +122,15 @@
 
 ---
 
-## P4 — Phase 2 & Future Extensions (Deferred Until PoC Verified)
+## P4 — Phase 2 & Future Extensions
 
-- [ ] **Single-Page 2 MiB Hardware Encode (`H264_ANNEXB` / `HEVC_ANNEXB`)**
-  - **Action:**
-    - Implement unified **D3D12 Video Encode (`ID3D12VideoEncoder`)** (NVIDIA + AMD + Intel) or dynamic **NVENC (`nvEncodeAPI64.dll`) + AMF (`amfrt64.dll`)** backend writing ultra-low-latency intra-refresh bitstreams directly into Chunk 0's `~1.5 MiB` payload region (`total_chunks == 1`).
-    - Add Linux host hardware decode (`FFmpeg`/VA-API/NVDEC → OpenGL DMA-BUF zero-copy interop).
+- [x] **Single-Page 2 MiB Hardware Encode (`H264_ANNEXB` / `HEVC_ANNEXB`) & VA-API/NVDEC Decode** *(Implemented & live-verified smooth in-game on Windows 11 VFIO + AMD Radeon 660M VA-API host!)*
+  - **Files:** [`guest/src/hw_encoder.hpp`](file:///home/robert/gitrepos/xnqs/BarelyMetalView/guest/src/hw_encoder.hpp), [`guest/src/hw_encoder.cpp`](file:///home/robert/gitrepos/xnqs/BarelyMetalView/guest/src/hw_encoder.cpp), [`guest/src/mem_ring.cpp`](file:///home/robert/gitrepos/xnqs/BarelyMetalView/guest/src/mem_ring.cpp), [`guest/src/dxgi_capture.cpp`](file:///home/robert/gitrepos/xnqs/BarelyMetalView/guest/src/dxgi_capture.cpp), [`host/src/video_decoder.hpp`](file:///home/robert/gitrepos/xnqs/BarelyMetalView/host/src/video_decoder.hpp), [`host/src/video_decoder.cpp`](file:///home/robert/gitrepos/xnqs/BarelyMetalView/host/src/video_decoder.cpp), [`host/src/frame_reader.cpp`](file:///home/robert/gitrepos/xnqs/BarelyMetalView/host/src/frame_reader.cpp), [`host/src/renderer.cpp`](file:///home/robert/gitrepos/xnqs/BarelyMetalView/host/src/renderer.cpp), [`host/tests/test_host_pipeline.cpp`](file:///home/robert/gitrepos/xnqs/BarelyMetalView/host/tests/test_host_pipeline.cpp)
+  - **Completed:**
+    - Single-page 2 MiB inline Chunk 0 ring (`total_chunks == 1`, `4 × 384,000 B` slots = `1.536 MB <= BMV_INLINE_RING_SIZE`, verified in `test_single_page_2m_inline_encoded_ring` under `Release` & `ASan`+`UBSan`).
+    - Universal NVIDIA NVENC / AMD AMF / Intel QSV guest encoder via D3D11 `VideoProcessor` (triple-buffered VRAM NV12 pool, zero CPU pixel readback) + Media Foundation Hardware MFT (`AVLowLatencyMode`, 0 B-frames, tight VBV CBR `--bitrate 25` default, `--gop 30` IDR cadence; only inbox `MFPlat.DLL` + `ole32.dll` added).
+    - Linux host low-latency FFmpeg **VA-API** (`/dev/dri/renderD128` fallback) / **NVDEC** / slice-threaded CPU decoder with in-order encoded ring draining, IDR keyframe gating, and exact studio BT.709 limited-range NV12 → RGB shader conversion.
+    - Eliminated guest-side 3D game jitter via immediate `dupl_->ReleaseFrame()` directly after copying into `vp_src_tex_`, pre-`AcquireNextFrame` high-res timer pacing (`--max-fps`), `IDXGIDevice::SetGPUThreadPriority(-1)`, and adaptive cursor polling (250 Hz desktop / 60 Hz hidden in-game).
 - [ ] **Optional Audio Transport Evaluation**
   - **Action:** Decide post-PoC whether QEMU `ich9-intel-hda` → PipeWire/PulseAudio is sufficient or if an optional WASAPI loopback PCM ring should be exposed via `bmv_control_block_t::ext_reserved`.
 - [ ] **Optional `WGC` (`Windows.Graphics.Capture`) Capture Backend**

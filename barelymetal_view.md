@@ -3,7 +3,7 @@
 **BarelyMetalView** is a zero-`ivshmem`, zero-socket, zero-kernel-driver display viewer for the BarelyMetal KVM/QEMU stack. It delivers sub-millisecond frames and an independent hardware cursor plane from a VFIO Windows guest to a Linux host (Wayland & X11) by having the host read a lock-free ring buffer directly out of QEMU's shared guest RAM backing (`PROT_READ` only).
 
 > [!NOTE]
-> **Status:** **Phase 1 PoC live-verified on Windows 11 VFIO (`0/84` VMAware)** — P0 protocol + `ASan`/`UBSan` tests passing, P1 Windows `bmv-guest.exe` cross-compiled standalone (zero network/MinGW DLL imports, `PerMonitorV2` DPI manifest, 1000 Hz `GetCursorPos` thread, automatic `2 MiB → 4 KiB` fallback), P2 Linux `bmv-host` SDL3/OpenGL 3.3 Core (double-buffered PBOs, 1-frame-in-flight `GLsync` fence, zero-flash 4 KiB page-migration rescan, `--borderless` / `Shift+F11`). See [`plans/view_todo.md`](./plans/view_todo.md).
+> **Status:** **Phase 1 & Phase 2 live-verified on Windows 11 VFIO (`0/84` VMAware)** — Supports both universal **Raw BGRA/NV12** and **Single-Page 2 MiB Hardware H.264/HEVC** (D3D11 VideoProcessor + Media Foundation HW MFT for NVIDIA/AMD/Intel + Linux FFmpeg VA-API/NVDEC decode), early-boot `LocalSystem` Secure Desktop service (Logon/Lock/`Ctrl+Alt+Del`/UAC), smooth in-game frame pacing, and idle dark-blue starfield HUD. See [`plans/view_todo.md`](./plans/view_todo.md).
 > **Target Repository:** [`xnqs/BarelyMetalView`](https://github.com/xnqs/BarelyMetalView) (`/home/robert/gitrepos/xnqs/BarelyMetalView`)
 
 ---
@@ -46,20 +46,21 @@ BarelyMetalView/
 │       ├── com_ptr.hpp             # Lightweight RAII ComPtr (MinGW + MSVC compatible)
 │       ├── main.cpp                # Headless producer lifecycle + clean header zeroing on exit
 │       ├── mem_ring.hpp/.cpp       # 2 MiB MEM_LARGE_PAGES allocator + automatic 4 KiB fallback
-│       ├── dxgi_capture.hpp/.cpp   # IDXGIOutputDuplication, OpenInputDesktop/SetThreadDesktop, 1000 Hz cursor thread
+│       ├── dxgi_capture.hpp/.cpp   # IDXGIOutputDuplication, immediate ReleaseFrame, paced capture, Secure Desktop, 250/60 Hz cursor
+│       ├── hw_encoder.hpp/.cpp     # [Phase 2] D3D11 VideoProcessor + MF HW MFT (NVENC/AMF/QSV) -> single 2 MiB Chunk 0 ring
 │       ├── nv12_convert.hpp/.cpp   # Vendor-agnostic D3D11 compute shader BGRA -> NV12 + staging readback
-│       ├── service.hpp/.cpp        # LocalSystem Session 0 -> Console Session worker (Logon/Lock/Ctrl+Alt+Del/UAC)
-│       └── encoders/               # [Phase 2] Single-page 2 MiB HW encode (D3D12 Video / NVENC / AMF)
+│       └── service.hpp/.cpp        # LocalSystem Session 0 -> Console Session worker (Logon/Lock/Ctrl+Alt+Del/UAC)
 └── host/                           # Linux C++20 viewer (Wayland + X11)
     ├── CMakeLists.txt
     ├── src/
     │   ├── gl_loader.hpp           # Minimal OpenGL 3.3 Core proc loader via SDL_GL_GetProcAddress
-    │   ├── main.cpp                # CLI (--vm/--pid/--file, --fullscreen/--borderless, --pin-core) + swap coalescing
+    │   ├── main.cpp                # CLI (--vm/--pid/--file, --fullscreen/--borderless, --sw-decode) + in-order drain
     │   ├── ram_scanner.hpp/.cpp    # PROT_READ mmap of QEMU memfd/file + 2 MiB / 4 KiB invariant scan
-    │   ├── frame_reader.hpp/.cpp   # Seqlock frame + odd/even cursor reader + adaptive polling
-    │   └── renderer.hpp/.cpp       # SDL3 + OpenGL 3.3 Core (PBOs, GLsync fence, BGRA/NV12 + XOR cursor + idle starfield HUD)
+    │   ├── frame_reader.hpp/.cpp   # Seqlock frame (latest raw / in-order encoded) + odd/even cursor reader
+    │   ├── video_decoder.hpp/.cpp  # [Phase 2] Low-latency FFmpeg VA-API / NVDEC / CPU H.264 & HEVC decoder
+    │   └── renderer.hpp/.cpp       # SDL3 + OpenGL 3.3 Core (PBOs, GLsync fence, BGRA/NV12 full+studio + XOR cursor + starfield HUD)
     └── tests/
-        └── test_host_pipeline.cpp  # End-to-end 2 MiB & 4 KiB scattered + migration + cursor seqlock tests
+        └── test_host_pipeline.cpp  # End-to-end 2 MiB, 4 KiB migration, cursor seqlock, and single-page inline ring tests
 ```
 
 ---
@@ -113,8 +114,9 @@ Every 2 MiB chunk begins with a 64-byte `bmv_chunk_header_t`:
   - Windows Guest DXGI Desktop Duplication producer (`RAW_BGRA` + D3D11 compute `RAW_NV12`) + independent hardware cursor plane
   - Linux Host `PROT_READ` scanner + SDL3 (Wayland & X11) + OpenGL 3.3 Core renderer with NV12 shader & hardware cursor compositing (`COLOR`, `MONOCHROME`, `MASKED_COLOR`)
   - End-to-end latency, CPU jitter, and VMAware / stealth verification
-- **Phase 2 (Single-Page 2 MiB Hardware Encode):**
-  - Add `H264_ANNEXB` / `HEVC_ANNEXB` encoder backend (**D3D12 Video Encode** for unified NVIDIA/AMD/Intel, or dynamic **NVENC + AMF**) writing into Chunk 0's `~1.5 MiB` ring (`total_chunks == 1`) + host VA-API/NVDEC decode
+- **Phase 2 (Single-Page 2 MiB Hardware Encode — Completed & Live-Verified):**
+  - Implemented unified D3D11 `VideoProcessor` (triple-buffered NV12 in VRAM, zero CPU pixel readback) + Media Foundation Hardware MFT (`H264_ANNEXB` / `HEVC_ANNEXB` across NVIDIA NVENC, AMD AMF, and Intel QSV) writing directly into Chunk 0's `~1.5 MiB` inline ring (`total_chunks == 1`, `4 × 384,000 B` slots).
+  - Implemented Linux host low-latency FFmpeg **VA-API / NVDEC / CPU** decode with in-order ring draining, IDR keyframe gating, studio BT.709 limited-range shader path, immediate DXGI `ReleaseFrame()`, paced capture (`--max-fps`), and adaptive cursor polling (250 Hz desktop / 60 Hz hidden in-game) for smooth 3D gameplay.
 - **Phase 3 (Optional Post-PoC Evaluation):**
   - Evaluate whether to keep audio on QEMU `ich9-intel-hda` → PipeWire/PulseAudio or enable an optional WASAPI loopback PCM ring via `ext_reserved`
 
