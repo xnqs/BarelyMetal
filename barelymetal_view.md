@@ -57,7 +57,7 @@ BarelyMetalView/
     │   ├── main.cpp                # CLI (--vm/--pid/--file, --fullscreen/--borderless, --pin-core) + swap coalescing
     │   ├── ram_scanner.hpp/.cpp    # PROT_READ mmap of QEMU memfd/file + 2 MiB / 4 KiB invariant scan
     │   ├── frame_reader.hpp/.cpp   # Seqlock frame + odd/even cursor reader + adaptive polling
-    │   └── renderer.hpp/.cpp       # SDL3 + OpenGL 3.3 Core (PBOs, GLsync fence, BGRA/NV12 + XOR cursor)
+    │   └── renderer.hpp/.cpp       # SDL3 + OpenGL 3.3 Core (PBOs, GLsync fence, BGRA/NV12 + XOR cursor + idle starfield HUD)
     └── tests/
         └── test_host_pipeline.cpp  # End-to-end 2 MiB & 4 KiB scattered + migration + cursor seqlock tests
 ```

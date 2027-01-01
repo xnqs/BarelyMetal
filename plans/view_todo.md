@@ -115,6 +115,11 @@
     - Added `MemRing::matches()` to reuse the pinned 2 MiB `MEM_LARGE_PAGES` ring across desktop switches when resolution is unchanged (zero host re-scan, zero black flash).
     - Cross-compiled cleanly with zero warnings and verified zero new DLL imports via `objdump -p`.
 
+- [x] **Idle atmospheric starfield & `"Waiting for guest..."` HUD ([`host/src/renderer.cpp`](file:///home/robert/gitrepos/xnqs/BarelyMetalView/host/src/renderer.cpp), [`host/src/main.cpp`](file:///home/robert/gitrepos/xnqs/BarelyMetalView/host/src/main.cpp))**
+  - **Action:**
+    - Added 3-layer procedural GLSL 330 Core midnight-blue starfield (randomly dispersing pinpoint white stars with smooth fade-in/out & twinkle) rendered at 60 FPS while decoupled RAM scanning stays at 350 ms.
+    - Added zero-dependency proportional 10 px bitmap glyph texture (`GL_R8`) for a bottom-left `"Waiting for guest..."` HUD with animated ellipsis, drop shadow, and pulsing status dot.
+
 ---
 
 ## P4 — Phase 2 & Future Extensions (Deferred Until PoC Verified)
