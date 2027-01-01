@@ -11,7 +11,7 @@
 1. **[QEMU](https://github.com/xnqs/qemu)** — Emulated hardware identity, Intel+AMD auto-matched PCI/HPET/SMBIOS defaults, clean DSDT/MADT/FADT/PIT (`PNP0100`), `fw_cfg`, storage/USB/HDA/PCI sanitization, and `RDPRU`/CPUID passthrough.
 2. **[EDK2 / OVMF](https://github.com/xnqs/edk2)** *(+ optional SeaBIOS)* — UEFI firmware matching patched `fw_cfg` signatures + `ExitBootServices` lock, AMI/OEM strings, `BGRT` boot logo, hardened TCG 2.0 PCR 0 Measured Boot logs, Secure Boot, SMM, and TPM 2.0.
 3. **[Linux Kernel (`kvm.ko`)](https://github.com/xnqs/BarelyMetalLinux)** — 9 `arch/x86/kvm/` patches for CPUID fallback, `TSC_OFFSET` VM-exit timing compensation & slewing, MSR handling/telemetry, `#UD`/`#DB` & AMD SVM `#GP`→`#UD` emulation, native `RDPRU`, and opt-in AMD runtime `cpuid_passthrough`.
-4. **[BarelyMetalView](https://github.com/xnqs/BarelyMetalView)** *(Phase 1–3 live-verified — `0/84` VMAware, `~0.7%` CPU)* — Zero-`ivshmem`, zero-socket, zero-kernel-driver out-of-band display viewer (Raw BGRA/NV12 + single-page 2 MiB HW H.264/HEVC encode, zero-copy VA-API → EGLImage DMA-BUF / NVDEC decode, DXGI/WGC/NvFBC capture, early-boot Secure Desktop service, hardware cursor plane, idle starfield HUD, Wayland & X11).
+4. **[BarelyMetalView](https://github.com/xnqs/BarelyMetalView)** *(Phase 1–3 live-verified — `0/84` VMAware, `~0.7%` CPU)* — Zero-`ivshmem`, zero-socket, zero-kernel-driver out-of-band display viewer (Raw BGRA/NV12 + single-page 2 MiB direct native NVENC/AMF & MF HW H.264/HEVC encode up to 50 Mbps, zero-copy VA-API → EGLImage DMA-BUF / NVDEC decode, DXGI/WGC/NvFBC capture, early-boot Secure Desktop service, hardware cursor plane, idle starfield HUD, Wayland & X11).
 
 ---
 
