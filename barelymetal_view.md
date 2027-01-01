@@ -117,8 +117,11 @@ Every 2 MiB chunk begins with a 64-byte `bmv_chunk_header_t`:
 - **Phase 2 (Single-Page 2 MiB Hardware Encode — Completed & Live-Verified):**
   - Implemented unified D3D11 `VideoProcessor` (triple-buffered NV12 in VRAM, zero CPU pixel readback) + Media Foundation Hardware MFT (`H264_ANNEXB` / `HEVC_ANNEXB` across NVIDIA NVENC, AMD AMF, and Intel QSV) writing directly into Chunk 0's `~1.5 MiB` inline ring (`total_chunks == 1`, `4 × 384,000 B` slots).
   - Implemented Linux host low-latency FFmpeg **VA-API / NVDEC / CPU** decode with in-order ring draining, IDR keyframe gating, studio BT.709 limited-range shader path, immediate DXGI `ReleaseFrame()`, paced capture (`--max-fps`), and adaptive cursor polling (250 Hz desktop / 60 Hz hidden in-game) for smooth 3D gameplay.
-- **Phase 3 (Optional Post-PoC Evaluation):**
-  - Evaluate whether to keep audio on QEMU `ich9-intel-hda` → PipeWire/PulseAudio or enable an optional WASAPI loopback PCM ring via `ext_reserved`
+- **Phase 3 (Next Upgrades — Zero-Copy & Native Silicon Optimization):**
+  - **Direct Native NVENC (`nvEncodeAPI64.dll`) + AMD AMF (`amfrt64.dll`):** Dynamic `LoadLibraryW` backends accepting DXGI BGRA directly (eliminating `VideoProcessorBlt`), enabling `ULTRA_LOW_LATENCY`, single-frame VBV, and intra-refresh (keeping Media Foundation MFT as fallback for Intel).
+  - **Host Zero-Copy VA-API → OpenGL DMA-BUF Interop:** Export decoded VA-API surfaces directly via `vaExportSurfaceHandle` → `EGLImage` → OpenGL textures (zero host CPU RAM pixel copies).
+  - **Optional Capture Backends (`WGC` / `NvFBC`):** Add `--capture wgc` for HDR/MPO edge cases and optional dynamic `NvFBC64.dll` for Workstation/Quadro GPUs (unpatched signed drivers only).
+  - **Optional Audio Transport Evaluation:** Decide whether to keep audio on QEMU `ich9-intel-hda` → PipeWire/PulseAudio or enable an optional WASAPI loopback PCM ring via `ext_reserved`.
 
 ---
 
@@ -136,6 +139,9 @@ Add shared `memfd` backing to your domain XML (no `ivshmem` and no 1 GiB static 
 - **Permissions note:** To let `bmv-host` open `/proc/<qemu-pid>/fd/<memfd>` as your desktop user without `root`, either run QEMU as your desktop user in `/etc/libvirt/qemu.conf` (`user = "<your-user>"`) or use an explicit `memory-backend-file` in `/dev/shm` / `/dev/hugepages` with group read permission (`chmod 640`) and pass `--file <path>`.
 - **Windows guest (Recommended — Early-Boot Service):** Copy `bmv-guest.exe` to `C:\Program Files\BarelyMetalView\bmv-guest.exe` and run once from an Administrator PowerShell:
   ```powershell
+  # Recommended: single-page 2 MiB HW encode (NVIDIA NVENC / AMD AMF / Intel QSV)
+  & "C:\Program Files\BarelyMetalView\bmv-guest.exe" --install-service --format hevc --bitrate 25 --gop 30
+  # Or raw uncompressed NV12:
   & "C:\Program Files\BarelyMetalView\bmv-guest.exe" --install-service --format nv12
   ```
   Installs & starts `BMVDisplaySvc` (`LocalSystem`, `SERVICE_AUTO_START`), capturing **User Selection / Logon**, **Lock Screen**, **`Ctrl+Alt+Del`**, and **UAC** via `OpenInputDesktop()`/`SetThreadDesktop()` while reusing the same `MemRing` across desktop switches (preserving boot-time 2 MiB `MEM_LARGE_PAGES`). Remove anytime with `--uninstall-service`.

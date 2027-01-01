@@ -131,7 +131,19 @@
     - Universal NVIDIA NVENC / AMD AMF / Intel QSV guest encoder via D3D11 `VideoProcessor` (triple-buffered VRAM NV12 pool, zero CPU pixel readback) + Media Foundation Hardware MFT (`AVLowLatencyMode`, 0 B-frames, tight VBV CBR `--bitrate 25` default, `--gop 30` IDR cadence; only inbox `MFPlat.DLL` + `ole32.dll` added).
     - Linux host low-latency FFmpeg **VA-API** (`/dev/dri/renderD128` fallback) / **NVDEC** / slice-threaded CPU decoder with in-order encoded ring draining, IDR keyframe gating, and exact studio BT.709 limited-range NV12 → RGB shader conversion.
     - Eliminated guest-side 3D game jitter via immediate `dupl_->ReleaseFrame()` directly after copying into `vp_src_tex_`, pre-`AcquireNextFrame` high-res timer pacing (`--max-fps`), `IDXGIDevice::SetGPUThreadPriority(-1)`, and adaptive cursor polling (250 Hz desktop / 60 Hz hidden in-game).
+- [ ] **Direct Native Vendor Encoders (`nvEncodeAPI64.dll` for NVIDIA + `amfrt64.dll` for AMD, MF MFT fallback for Intel)** *(Highest-impact guest latency & quality upgrade)*
+  - **Why:** Media Foundation HW MFT adds COM/async event overhead, requires a `ID3D11VideoProcessor` BGRA→NV12 pass on the GPU, and hides low-level ultra-low-latency tuning.
+  - **Action:**
+    - Dynamically load `nvEncodeAPI64.dll` (NVIDIA) and `amfrt64.dll` (AMD) from `System32` via `LoadLibraryW` (zero bundled SDK DLLs, 100% signed official driver APIs, works on all consumer GeForce/Radeon GPUs; fall back cleanly to existing Media Foundation MFT on Intel).
+    - Feed DXGI's `DXGI_FORMAT_B8G8R8A8_UNORM` texture directly (`NV_ENC_BUFFER_FORMAT_ARGB` / `AMF_SURFACE_BGRA`) so RGB→YUV runs inside the dedicated video silicon with **zero `VideoProcessorBlt` pass** on the 3D GPU.
+    - Enable true `ULTRA_LOW_LATENCY` tuning, single-frame VBV, and **Cyclic Intra-Refresh (CIR)** to eliminate IDR frame-size spikes and allow higher bitrates (40–60 Mbps) cleanly inside the single 2 MiB page at ~1 ms encode time.
+- [ ] **Host Zero-Copy VA-API → OpenGL DMA-BUF Interop (`vaExportSurfaceHandle` → `EGLImage`)** *(Highest-impact host latency & CPU upgrade)*
+  - **Why:** Currently `bmv-host` decodes on the GPU via VA-API, downloads NV12 to host CPU RAM (`av_hwframe_transfer_data`), and uploads it back to OpenGL via PBO.
+  - **Action:**
+    - Export the decoded VA-API surface (`VASurfaceID`) directly as a Linux `DMA-BUF` via `vaExportSurfaceHandle()`, import Y and UV planes into OpenGL textures via `eglCreateImageKHR` + `glEGLImageTargetTexture2DOES`, and render with the existing GLSL NV12 + hardware cursor shader—eliminating 100% of host CPU pixel copies (`< 0.5 ms` host decode+present).
+- [ ] **Optional Alternative Capture Backends (`--capture wgc` & opt-in `--capture nvfbc`)**
+  - **Action:**
+    - Add `--capture wgc` (`Windows.Graphics.Capture`) alongside DXGI Desktop Duplication for HDR / MPO / multi-GPU edge cases (keeping DXGI default for `WinSta0\Winlogon` Logon/UAC/`Ctrl+Alt+Del` support).
+    - Optionally add a dynamic `LoadLibraryW(L"NvFBC64.dll")` (`--capture nvfbc`) backend for Workstation/Quadro GPUs (note: consumer GeForce GPUs lock `NvFBC64.dll` unless patched, which breaks Authenticode signatures and is not recommended for BarelyMetal stealth; AMD RapidFire is discontinued and `AMFDisplayCapture` uses DXGI on Win10/11).
 - [ ] **Optional Audio Transport Evaluation**
-  - **Action:** Decide post-PoC whether QEMU `ich9-intel-hda` → PipeWire/PulseAudio is sufficient or if an optional WASAPI loopback PCM ring should be exposed via `bmv_control_block_t::ext_reserved`.
-- [ ] **Optional `WGC` (`Windows.Graphics.Capture`) Capture Backend**
-  - **Action:** Add `--capture wgc` alongside DXGI Desktop Duplication for HDR / multi-GPU edge cases.
+  - **Action:** Decide whether QEMU `ich9-intel-hda` → PipeWire/PulseAudio is sufficient or if an optional WASAPI loopback PCM ring should be exposed via `bmv_control_block_t::ext_reserved`.
