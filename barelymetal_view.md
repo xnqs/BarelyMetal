@@ -46,7 +46,9 @@ BarelyMetalView/
 │       ├── com_ptr.hpp             # Lightweight RAII ComPtr (MinGW + MSVC compatible)
 │       ├── main.cpp                # Headless producer lifecycle + clean header zeroing on exit
 │       ├── mem_ring.hpp/.cpp       # 2 MiB MEM_LARGE_PAGES allocator + automatic 4 KiB fallback
-│       ├── dxgi_capture.hpp/.cpp   # IDXGIOutputDuplication, immediate ReleaseFrame, paced capture, Secure Desktop, 250/60 Hz cursor
+│       ├── dxgi_capture.hpp/.cpp   # IDXGIOutputDuplication (default) + WGC/NvFBC dispatch, paced capture, Secure Desktop, 250/60 Hz cursor
+│       ├── wgc_backend.hpp/.cpp    # [Phase 3] Free-threaded Windows.Graphics.Capture backend (dynamic WinRT, Win11 borderless, DXGI Secure Desktop fallback)
+│       ├── nvfbc_backend.hpp/.cpp  # [Phase 3] Opt-in dynamic NvFBC64.dll backend (Quadro/Workstation/vGPU + graceful DXGI fallback)
 │       ├── hw_encoder.hpp/.cpp     # [Phase 2] D3D11 VideoProcessor + MF HW MFT (NVENC/AMF/QSV) -> single 2 MiB Chunk 0 ring
 │       ├── nv12_convert.hpp/.cpp   # Vendor-agnostic D3D11 compute shader BGRA -> NV12 + staging readback
 │       └── service.hpp/.cpp        # LocalSystem Session 0 -> Console Session worker (Logon/Lock/Ctrl+Alt+Del/UAC)
@@ -120,7 +122,7 @@ Every 2 MiB chunk begins with a 64-byte `bmv_chunk_header_t`:
 - **Phase 3 (Next Upgrades — Zero-Copy & Native Silicon Optimization):**
   - **Direct Native NVENC (`nvEncodeAPI64.dll`) + AMD AMF (`amfrt64.dll`):** Dynamic `LoadLibraryW` backends accepting DXGI BGRA directly (eliminating `VideoProcessorBlt`), enabling `ULTRA_LOW_LATENCY`, single-frame VBV, and intra-refresh (keeping Media Foundation MFT as fallback for Intel).
   - **Host Zero-Copy VA-API → OpenGL DMA-BUF Interop:** Export decoded VA-API surfaces directly via `vaExportSurfaceHandle` → `EGLImage` → OpenGL textures (zero host CPU RAM pixel copies).
-  - **Optional Capture Backends (`WGC` / `NvFBC`):** Add `--capture wgc` for HDR/MPO edge cases and optional dynamic `NvFBC64.dll` for Workstation/Quadro GPUs (unpatched signed drivers only).
+  - **Optional Capture Backends (`WGC` / `NvFBC` — Completed & Live-Verified):** Implemented `--capture wgc` (free-threaded `Windows.Graphics.Capture`, dynamic `combase.dll`/`d3d11.dll` WinRT resolution, Win11 border removal, native cursor with separate cursor plane suppression, automatic DXGI fallback on Secure Desktop) and opt-in `--capture nvfbc` (dynamic `NvFBC64.dll` loader with optional `-DBMV_NVFBC_SDK_DIR` official SDK support and graceful DXGI fallback on consumer GeForce GPUs). DXGI remains default for lowest latency and decoupled hardware cursor plane.
   - **Optional Audio Transport Evaluation:** Decide whether to keep audio on QEMU `ich9-intel-hda` → PipeWire/PulseAudio or enable an optional WASAPI loopback PCM ring via `ext_reserved`.
 
 ---
