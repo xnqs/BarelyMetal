@@ -3,7 +3,7 @@
 **BarelyMetalView** is a zero-`ivshmem`, zero-socket, zero-kernel-driver display viewer for the BarelyMetal KVM/QEMU stack. It delivers sub-millisecond frames and an independent hardware cursor plane from a VFIO Windows guest to a Linux host (Wayland & X11) by having the host read a lock-free ring buffer directly out of QEMU's shared guest RAM backing (`PROT_READ` only).
 
 > [!NOTE]
-> **Status:** **Phase 1 & Phase 2 live-verified on Windows 11 VFIO (`0/84` VMAware)** — Supports both universal **Raw BGRA/NV12** and **Single-Page 2 MiB Hardware H.264/HEVC** (D3D11 VideoProcessor + Media Foundation HW MFT for NVIDIA/AMD/Intel + Linux FFmpeg VA-API/NVDEC decode), early-boot `LocalSystem` Secure Desktop service (Logon/Lock/`Ctrl+Alt+Del`/UAC), smooth in-game frame pacing, and idle dark-blue starfield HUD. See [`plans/view_todo.md`](./plans/view_todo.md).
+> **Status:** **Phase 1, Phase 2 & Phase 3 (Zero-Copy DMA-BUF + WGC/NvFBC) live-verified on Windows 11 VFIO (`0/84` VMAware, `~0.7%` host & guest CPU)** — Supports both universal **Raw BGRA/NV12** and **Single-Page 2 MiB Hardware H.264/HEVC** (D3D11 VideoProcessor + Media Foundation HW MFT for NVIDIA/AMD/Intel + Linux FFmpeg VA-API **zero-copy DMA-BUF → EGLImage** / NVDEC decode), DXGI/WGC/NvFBC capture backends, early-boot `LocalSystem` Secure Desktop service (Logon/Lock/`Ctrl+Alt+Del`/UAC), smooth in-game frame pacing, and idle dark-blue starfield HUD. See [`plans/view_todo.md`](./plans/view_todo.md).
 > **Target Repository:** [`xnqs/BarelyMetalView`](https://github.com/xnqs/BarelyMetalView) (`/home/robert/gitrepos/xnqs/BarelyMetalView`)
 
 ---
@@ -55,12 +55,13 @@ BarelyMetalView/
 └── host/                           # Linux C++20 viewer (Wayland + X11)
     ├── CMakeLists.txt
     ├── src/
+    │   ├── dmabuf_frame.hpp        # [Phase 3] Move-only RAII DRM PRIME DMA-BUF + AVFrame ref holder
     │   ├── gl_loader.hpp           # Minimal OpenGL 3.3 Core proc loader via SDL_GL_GetProcAddress
-    │   ├── main.cpp                # CLI (--vm/--pid/--file, --fullscreen/--borderless, --sw-decode) + in-order drain
+    │   ├── main.cpp                # CLI (--vm/--pid/--file, --fullscreen/--borderless, --sw-decode, --no-dmabuf) + in-order drain
     │   ├── ram_scanner.hpp/.cpp    # PROT_READ mmap of QEMU memfd/file + 2 MiB / 4 KiB invariant scan
     │   ├── frame_reader.hpp/.cpp   # Seqlock frame (latest raw / in-order encoded) + odd/even cursor reader
-    │   ├── video_decoder.hpp/.cpp  # [Phase 2] Low-latency FFmpeg VA-API / NVDEC / CPU H.264 & HEVC decoder
-    │   └── renderer.hpp/.cpp       # SDL3 + OpenGL 3.3 Core (PBOs, GLsync fence, BGRA/NV12 full+studio + XOR cursor + starfield HUD)
+    │   ├── video_decoder.hpp/.cpp  # [Phase 2/3] Low-latency FFmpeg VA-API (DMA-BUF export) / NVDEC / CPU H.264 & HEVC decoder
+    │   └── renderer.hpp/.cpp       # SDL3 EGL/GL3.3 Core (DMA-BUF EGLImage zero-copy, PBOs, GLsync fence, BGRA/NV12 + XOR cursor + starfield HUD)
     └── tests/
         └── test_host_pipeline.cpp  # End-to-end 2 MiB, 4 KiB migration, cursor seqlock, and single-page inline ring tests
 ```
@@ -121,7 +122,7 @@ Every 2 MiB chunk begins with a 64-byte `bmv_chunk_header_t`:
   - Implemented Linux host low-latency FFmpeg **VA-API / NVDEC / CPU** decode with in-order ring draining, IDR keyframe gating, studio BT.709 limited-range shader path, immediate DXGI `ReleaseFrame()`, paced capture (`--max-fps`), and adaptive cursor polling (250 Hz desktop / 60 Hz hidden in-game) for smooth 3D gameplay.
 - **Phase 3 (Next Upgrades — Zero-Copy & Native Silicon Optimization):**
   - **Direct Native NVENC (`nvEncodeAPI64.dll`) + AMD AMF (`amfrt64.dll`):** Dynamic `LoadLibraryW` backends accepting DXGI BGRA directly (eliminating `VideoProcessorBlt`), enabling `ULTRA_LOW_LATENCY`, single-frame VBV, and intra-refresh (keeping Media Foundation MFT as fallback for Intel).
-  - **Host Zero-Copy VA-API → OpenGL DMA-BUF Interop:** Export decoded VA-API surfaces directly via `vaExportSurfaceHandle` → `EGLImage` → OpenGL textures (zero host CPU RAM pixel copies).
+  - **Host Zero-Copy VA-API → OpenGL DMA-BUF Interop (Completed & Live-Verified — `~0.7%` Host CPU):** Export decoded VA-API surfaces directly via `vaExportSurfaceHandle` (`DRM_PRIME_2`, separate `R8`/`GR88` layers with DRM modifiers) → `eglCreateImageKHR` → `glEGLImageTargetTexture2DOES` on both Wayland & X11 (`SDL_HINT_VIDEO_FORCE_EGL=1` with automatic GLX/PBO fallback), with `u_uv_scale`/`u_uv_max` macroblock-alignment cropping and `GLsync`-synchronized surface retirement.
   - **Optional Capture Backends (`WGC` / `NvFBC` — Completed & Live-Verified):** Implemented `--capture wgc` (free-threaded `Windows.Graphics.Capture`, dynamic `combase.dll`/`d3d11.dll` WinRT resolution, Win11 border removal, native cursor with separate cursor plane suppression, automatic DXGI fallback on Secure Desktop) and opt-in `--capture nvfbc` (dynamic `NvFBC64.dll` loader with optional `-DBMV_NVFBC_SDK_DIR` official SDK support and graceful DXGI fallback on consumer GeForce GPUs). DXGI remains default for lowest latency and decoupled hardware cursor plane.
   - **Optional Audio Transport Evaluation:** Decide whether to keep audio on QEMU `ich9-intel-hda` → PipeWire/PulseAudio or enable an optional WASAPI loopback PCM ring via `ext_reserved`.
 
